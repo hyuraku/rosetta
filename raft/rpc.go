@@ -540,6 +540,10 @@ func (rs *RaftState) sendHeartbeats(transport RPCTransport) {
 
 	currentTerm := rs.persistent.CurrentTerm
 
+	// First, so that a leader that is its own majority commits the no-op in this
+	// same tick.
+	rs.retryNoOpLocked()
+
 	// Re-evaluate the commit index before sending. The leader's own log counts
 	// towards every quorum, so a configuration in which it is already its own
 	// majority commits here rather than on a reply that may never come. This used

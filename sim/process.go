@@ -107,14 +107,24 @@ const (
 type saveFault struct {
 	outcome SaveOutcome
 	matches func(state *raft.PersistentState) bool
+	lasting bool
 }
 
 // FaultNextSave applies outcome to the node's next save for which matches
 // reports true, once. A nil matches means any save. It replaces an earlier fault
 // that has not struck yet.
 func (c *Cluster) FaultNextSave(id string, outcome SaveOutcome, matches func(state *raft.PersistentState) bool) {
-	c.nodes[id].disk.fault = &saveFault{outcome, matches}
+	c.nodes[id].disk.fault = &saveFault{outcome: outcome, matches: matches}
 }
+
+// FailSaves fails every save of the node for which matches reports true, until
+// RepairDisk or a restart. A nil matches means any save.
+func (c *Cluster) FailSaves(id string, matches func(state *raft.PersistentState) bool) {
+	c.nodes[id].disk.fault = &saveFault{outcome: FailSave, matches: matches, lasting: true}
+}
+
+// RepairDisk removes the node's disk fault, if it has one.
+func (c *Cluster) RepairDisk(id string) { c.nodes[id].disk.fault = nil }
 
 // SaveRaftState implements raft.Persister.
 func (p *process) SaveRaftState(state *raft.PersistentState) error {
@@ -126,7 +136,9 @@ func (p *process) SaveRaftState(state *raft.PersistentState) error {
 		fault = nil
 	}
 	if fault != nil {
-		p.disk.fault = nil
+		if !fault.lasting {
+			p.disk.fault = nil
+		}
 		switch fault.outcome {
 		case FailSave:
 			p.cluster.note(p.id + " failed to save")

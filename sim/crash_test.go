@@ -153,36 +153,42 @@ func endsWithNoOp(state *raft.PersistentState) bool {
 	return len(state.Log) > 0 && state.Log[len(state.Log)-1].Command == raft.NoOpCommand
 }
 
-// KNOWN_ISSUES.md R27, which is unfixed: a leader that fails to save its no-op
-// never tries again, so nothing commits until a client writes. This pins down
-// the current behavior; fixing R27 should turn the first half around.
-func TestLeaderWithoutNoOpCommitsNothingUntilAWrite(t *testing.T) {
+// KNOWN_ISSUES.md R27: a leader that cannot save its no-op commits nothing, but
+// keeps trying, so it recovers with its disk and needs no client write.
+func TestLeaderRetriesItsNoOp(t *testing.T) {
 	c := NewCluster(1, threeNodes)
 	defer c.Close()
 	for _, id := range c.nodeIDs {
-		c.FaultNextSave(id, FailSave, endsWithNoOp)
+		c.FailSaves(id, endsWithNoOp)
 	}
 	mustReach(t, c, "leader", 10*time.Second, func() bool { return len(c.elections) > 0 })
 	leader := c.elections[0]
-	c.Heal() // the disk failure was the last fault
 
-	committed, err := c.RunUntil(time.Minute, func() bool { return len(c.applied) > 0 })
+	committed, err := c.RunUntil(time.Second, func() bool { return len(c.applied) > 0 })
 	if err != nil {
 		t.Fatal(err)
 	}
 	if committed {
-		t.Fatalf("%v was applied without a write; is R27 fixed?", c.applied[0])
-	}
-	if len(c.elections) != 1 || !c.nodes[leader.Node].IsLeader() {
-		t.Fatalf("leadership moved, so this shows nothing: %v", c.elections)
+		t.Fatalf("%v was applied, though no node could save it", c.applied[0])
 	}
 
-	if _, _, accepted := c.Propose(leader.Node, "write"); !accepted {
-		t.Fatalf("leader %s refused a write", leader.Node)
+	for _, id := range c.nodeIDs {
+		c.RepairDisk(id)
 	}
-	mustReach(t, c, "commit of the write", time.Second, func() bool {
-		return slices.Contains(commandsAppliedBy(c, leader.Node), "write")
+	mustReach(t, c, "commit of the no-op", time.Second, func() bool {
+		return slices.Contains(commandsAppliedBy(c, leader.Node), raft.NoOpCommand)
 	})
+	if len(c.elections) != 1 || !c.nodes[leader.Node].IsLeader() {
+		t.Fatalf("leadership moved, so this shows no retry: %v", c.elections)
+	}
+
+	// One no-op is enough: later ticks must not add more.
+	if _, err := c.RunUntil(time.Second, func() bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.nodes[leader.Node].GetLogLength(); got != 1 {
+		t.Fatalf("the log has %d entries, want the no-op alone", got)
+	}
 }
 
 // Figure 8 of the Raft paper: an entry of an earlier term must not be committed
@@ -190,7 +196,7 @@ func TestLeaderWithoutNoOpCommitsNothingUntilAWrite(t *testing.T) {
 //
 // Rosetta's leaders append a no-op on election and always replicate up to the
 // end of the log, so an old entry never reaches a majority without a current one
-// alongside. The rule matters only if saving that no-op fails.
+// alongside. The rule matters only while saving that no-op fails.
 func TestOldTermEntryIsNotCommittedByCounting(t *testing.T) {
 	t.Parallel()
 	for seed := range uint64(100) {
@@ -224,15 +230,15 @@ func TestOldTermEntryIsNotCommittedByCounting(t *testing.T) {
 		c.Crash(second)
 
 		// 3. The first leader returns and wins again, having the longer log, but
-		// fails to save its no-op. It copies "old" to the third node.
-		c.FaultNextSave(first, FailSave, func(state *raft.PersistentState) bool {
+		// cannot save its no-op. It copies "old" to the third node.
+		c.FailSaves(first, func(state *raft.PersistentState) bool {
 			return endsWithNoOp(state) && len(state.Log) > index
 		})
 		c.Reconnect(first)
 		elected = len(c.elections)
 		reach("return of the first leader", func() bool { return len(c.elections) > elected })
-		if got := c.elections[elected].Node; got != first || c.nodes[first].disk.fault != nil {
-			t.Fatalf("seed %d: %s won, want %s with a failed no-op", seed, got, first)
+		if got := c.elections[elected].Node; got != first {
+			t.Fatalf("seed %d: %s won, want %s", seed, got, first)
 		}
 		third := c.nodeIDs[slices.IndexFunc(c.nodeIDs, func(id string) bool { return id != first && id != second })]
 		reach("copy of the old write", func() bool {
@@ -241,6 +247,9 @@ func TestOldTermEntryIsNotCommittedByCounting(t *testing.T) {
 		})
 		if _, err := c.RunUntil(120*time.Millisecond, func() bool { return false }); err != nil {
 			t.Fatal(err)
+		}
+		if got := c.nodes[first].GetLogLength(); got != index {
+			t.Fatalf("seed %d: %s has %d entries, want %d: it must not have a no-op", seed, first, got, index)
 		}
 
 		// 4. The second leader comes back with a newer last term, wins, and

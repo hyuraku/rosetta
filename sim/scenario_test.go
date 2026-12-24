@@ -30,7 +30,7 @@ var scenarios = map[string]scenario{
 // numbers are drawn, gives a seed a new meaning, so a failure worth keeping also
 // needs a test that sets it up step by step.
 var regressionSeeds = map[string][]uint64{
-	"chaos": {1162}, // KNOWN_ISSUES.md R27: TestLeaderWithoutNoOpCommitsNothingUntilAWrite
+	"chaos": {1162}, // KNOWN_ISSUES.md R27: TestLeaderRetriesItsNoOp
 }
 
 // runScenario returns the closed cluster, for its histories, and the outcome.
@@ -198,7 +198,7 @@ func chaos(c *Cluster) error {
 
 	c.Heal()
 	for _, id := range c.nodeIDs {
-		c.nodes[id].disk.fault = nil
+		c.RepairDisk(id)
 		if c.nodes[id].dead {
 			c.Restart(id)
 		}
@@ -207,9 +207,10 @@ func chaos(c *Cluster) error {
 	for _, a := range c.applied {
 		last = max(last, a.Index)
 	}
-	// Without a write the cluster might stay as it is: KNOWN_ISSUES.md R27.
-	if err := writeUntilCommitted(c, "final", c.nodeIDs); err != nil {
+	// It must recover without the help of a write (KNOWN_ISSUES.md R27), and only
+	// then prove that it still takes one.
+	if err := converge(c, last); err != nil {
 		return err
 	}
-	return converge(c, last)
+	return writeUntilCommitted(c, "final", c.nodeIDs)
 }
