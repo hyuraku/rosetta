@@ -9,11 +9,12 @@ import (
 	"rosetta/raft"
 )
 
-// commandsAppliedBy returns what a node has applied, in order.
+// commandsAppliedBy returns what a node has applied since it last started, in
+// order.
 func commandsAppliedBy(c *Cluster, node string) []string {
 	var commands []string
 	for _, a := range c.applied {
-		if a.Node == node {
+		if a.Node == node && a.Run == c.nodes[node].run {
 			commands = append(commands, a.Command)
 		}
 	}
@@ -103,12 +104,14 @@ func partition(t *testing.T, seed uint64) []Applied {
 // The completion criterion of Step 4 in
 // docs/deterministic-simulation-testing-plan.md.
 func TestPartitionedClusterConvergesAfterHealing(t *testing.T) {
+	t.Parallel()
 	for seed := range uint64(200) {
 		partition(t, seed)
 	}
 }
 
 func TestPartitionReplaysFromItsSeed(t *testing.T) {
+	t.Parallel()
 	for seed := range uint64(20) {
 		if first, second := partition(t, seed), partition(t, seed); !slices.Equal(first, second) {
 			t.Fatalf("seed %d applied %v, then %v", seed, first, second)

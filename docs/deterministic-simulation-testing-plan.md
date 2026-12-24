@@ -1,8 +1,8 @@
 # 決定論的シミュレーションテスト（DST）の実装計画
 
-> Last verified: 2026-12-24 against commit `1efa7fb`（Step 4 はこのコミットの上の変更）
+> Last verified: 2026-12-24 against commit `168500d`（Step 5 はこのコミットの上の変更）
 >
-> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4 は [`sim/replication_test.go`](../sim/replication_test.go) のシナリオと、`sim/invariants.go` の適用履歴の判定として実装済み。Step 5〜6 は未実装。
+> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4 は [`sim/replication_test.go`](../sim/replication_test.go) のシナリオと、`sim/invariants.go` の適用履歴の判定として実装済み。Step 5 は [`sim/process.go`](../sim/process.go) と [`sim/crash_test.go`](../sim/crash_test.go) に実装済み。Step 6 は未実装。
 
 Rosetta の Raft 実装で、通信の遅延やノードの停止が特定の順序で重なったときの挙動を検証する。同じコード、初期状態、設定、乱数の seed で実行すると、同じ順序でイベントが起き、同じステップで失敗を再現できることを目指す。
 
@@ -41,7 +41,7 @@ A から B と C に Ping を送り、受信側が Pong を返す。各メッセ
 
 **完了条件**　全ノードの適用履歴を照合し、同じログ位置に異なるコマンドが適用されたら失敗とする。通信の回復後は、シナリオで定めた仮想時間内に全ノードが多数派で確定したコマンドを適用する。
 
-**検出できないこと**　リーダーを1回隔離するだけのシナリオなので、前の term のエントリを複製数だけで確定してしまう誤り（論文 §5.4.2、Figure 8）は、`raft/rpc.go` の `updateCommitIndex` にわざと入れても見つからない。リーダーの交代を何度も重ねるシナリオが要る。Step 5 の停止と再起動で扱う。
+**検出できないこと**　前の term のエントリを複製数だけで確定してしまう誤り（論文 §5.4.2、Figure 8）は、`raft/rpc.go` の `updateCommitIndex` にわざと入れてもこのシナリオでは見つからない。新リーダーは当選時に no-op を追記し、複製は常にログの末尾まで送るため、古いエントリが過半数に届くときは現 term の no-op も必ず届いている。この防御が効くのは no-op の保存に失敗したときで、Step 5 で扱う。
 
 追加課題として [KNOWN_ISSUES.md の R22](../KNOWN_ISSUES.md) を扱う。新規参加ノード（learner）が複製に応答するたびに、その応答が届く直前に次の書き込みを入れる。書き込みが続く間は昇格が遅れ、止めると昇格する経過を記録する。`TestLearnerPromotionStarvesUnderWrites` が現状の挙動として固定しており、R22 を直したらこのテストの前半を書き換える。
 
@@ -50,6 +50,13 @@ A から B と C に Ping を送り、受信側が Pong を返す。各メッセ
 [Storage](../persistence/interface.go) に合わせてノードごとの仮想ディスクを用意する。まず保存操作を1回単位で扱い、保存完了の直前と直後にノードを停止する。再起動時はメモリ上の状態と旧プロセスのタイマーを破棄し、保存済みのデータから復元する。部分書き込みの再現は後続課題とする。
 
 **完了条件**　保存完了の直前なら前回の保存内容、直後なら最新の保存内容から復旧する。投票を保存して応答したノードが、再起動後に同じ term で別の候補へ投票しないことも確かめる。
+
+加えて次の2つを検査する。
+
+- **Figure 8**（`TestOldTermEntryIsNotCommittedByCounting`）　no-op の保存だけを失敗させ、前の term のエントリが過半数に複製されても確定しないことを確かめる。
+- **ランダムな障害**（`TestChaosKeepsSafetyAndRecovers`）　停止、再起動、保存の失敗、隔離、書き込みを seed で混ぜ、最後に障害を止めて、適用済みのエントリを失わずに全ノードが一致することを確かめる。この検査で [KNOWN_ISSUES.md の R27](../KNOWN_ISSUES.md) が見つかった。未修正なので、収束を待つ前に書き込みを1件入れて避けている。
+
+仮想ディスクが扱うのは Raft の状態（`SaveRaftState`）だけである。スナップショットの保存、ログ圧縮、KV 層、実際の `FileStorage` は検証の対象外である。
 
 ## Step 6　複数の seed による自動検証
 

@@ -33,10 +33,12 @@ type Election struct {
 }
 
 // Applied records that a node delivered a committed log entry to its state
-// machine.
+// machine. Run counts the node's starts from 1; a restarted node applies its
+// log again from the beginning.
 type Applied struct {
 	At      time.Duration
 	Node    string
+	Run     int
 	Index   int
 	Term    int
 	Command string
@@ -53,9 +55,11 @@ type Cluster struct {
 	seed      uint64
 	scheduler *Scheduler
 	network   *Network
+	timing    raft.Timing
+	voters    []string
 	nodeIDs   []string // sorted, joining nodes included
-	nodes     map[string]*raft.RaftNode
-	applyChs  map[string]chan raft.ApplyMsg
+	nodes     map[string]*process
+	crashed   []*process // replaced by a restart, kept for Close
 
 	running  *task // the goroutine in control, nil when it is the caller's
 	lastCall uint64
@@ -79,24 +83,19 @@ func NewCluster(seed uint64, cfg *ClusterConfig) *Cluster {
 		seed:      seed,
 		scheduler: s,
 		network:   NewNetwork(s, seed, cfg.Network),
+		timing:    cfg.Timing,
+		voters:    cfg.NodeIDs,
 		nodeIDs:   slices.Sorted(slices.Values(slices.Concat(cfg.NodeIDs, cfg.Joining))),
-		nodes:     make(map[string]*raft.RaftNode),
-		applyChs:  make(map[string]chan raft.ApplyMsg),
+		nodes:     make(map[string]*process),
 		calls:     make(map[uint64]*call),
 	}
 	for i, id := range c.nodeIDs {
 		c.network.Register(id, func(m Message) { c.receive(id, m) })
-		c.applyChs[id] = make(chan raft.ApplyMsg, applyBuffer)
 		// Stream 0 of the seed is the network's; each node has its own, so one
 		// node drawing more numbers does not disturb the others.
 		//nolint:gosec // G404, G115: a repeatable RNG is the point; i is small
 		rng := rand.New(rand.NewPCG(seed, uint64(i)+1))
-		node, err := raft.NewRaftNodeWithPersister(id, cfg.NodeIDs, transport{c, id}, c.applyChs[id], nil,
-			raft.WithTiming(cfg.Timing), raft.WithRuntime(runtime{c, rng}))
-		if err != nil {
-			panic(fmt.Sprintf("sim: start node %q: %v", id, err)) // impossible without a persister
-		}
-		c.nodes[id] = node
+		c.nodes[id] = c.startProcess(id, 1, rng, &disk{})
 	}
 	return c
 }
@@ -117,8 +116,12 @@ func (c *Cluster) Heal() { c.network.Heal() }
 // was given. It reports false if the node does not believe it is the leader. An
 // accepted command may still be lost.
 func (c *Cluster) Propose(node, command string) (index, term int, accepted bool) {
-	index, term, isLeader, err := c.nodes[node].Start(command)
-	return index, term, isLeader && err == nil
+	p := c.nodes[node]
+	if p.dead {
+		return 0, 0, false
+	}
+	index, term, isLeader, err := p.Start(command)
+	return index, term, isLeader && err == nil && !p.dead
 }
 
 // Applied returns every log entry applied by any node so far, in order.
@@ -163,21 +166,29 @@ func (c *Cluster) Close() {
 	for _, id := range c.nodeIDs {
 		c.nodes[id].Kill()
 	}
+	for _, p := range c.crashed {
+		p.Kill()
+	}
 }
 
 // observe brings both histories up to date, which empties the apply channels.
 func (c *Cluster) observe() {
 	for _, id := range c.nodeIDs {
-		term, isLeader := c.nodes[id].GetState()
+		p := c.nodes[id]
+		if p.dead {
+			continue
+		}
+		term, isLeader := p.GetState()
 		if isLeader && !slices.ContainsFunc(c.elections, func(e Election) bool {
 			return e.Term == term && e.Node == id
 		}) {
 			c.elections = append(c.elections, Election{At: c.Now(), Term: term, Node: id})
 		}
-		for len(c.applyChs[id]) > 0 {
-			msg := <-c.applyChs[id]
+		for len(p.applyCh) > 0 {
+			msg := <-p.applyCh
 			c.applied = append(c.applied, Applied{
-				At: c.Now(), Node: id, Index: msg.CommandIndex, Term: msg.CommandTerm, Command: fmt.Sprint(msg.Command),
+				At: c.Now(), Node: id, Run: p.run,
+				Index: msg.CommandIndex, Term: msg.CommandTerm, Command: fmt.Sprint(msg.Command),
 			})
 		}
 	}
@@ -219,6 +230,7 @@ func (t *task) park() {
 
 // call is an RPC whose sender is parked waiting for it.
 type call struct {
+	from   *process
 	sender *task
 	reply  any
 	err    error
@@ -242,8 +254,8 @@ func (m rpcMessage) String() string {
 
 // send performs one RPC from the running task, parking it until the reply
 // arrives or the deadline passes.
-func (c *Cluster) send(ctx context.Context, from, to string, args any) (any, error) {
-	if c.closing {
+func (c *Cluster) send(ctx context.Context, from *process, to string, args any) (any, error) {
+	if from.stopped() {
 		return nil, context.Canceled
 	}
 	if c.running == nil {
@@ -255,9 +267,9 @@ func (c *Cluster) send(ctx context.Context, from, to string, args any) (any, err
 	}
 	c.lastCall++
 	id := c.lastCall
-	pending := &call{sender: c.running}
+	pending := &call{from: from, sender: c.running}
 	c.calls[id] = pending
-	c.network.Send(from, to, rpcMessage{call: id, body: args})
+	c.network.Send(from.id, to, rpcMessage{call: id, body: args})
 	c.scheduler.After(timeout, func() { c.finish(id, nil, context.DeadlineExceeded) })
 	pending.sender.park()
 	return pending.reply, pending.err
@@ -276,18 +288,21 @@ func (c *Cluster) finish(id uint64, reply any, err error) {
 
 // receive handles a message delivered to a node.
 func (c *Cluster) receive(id string, m Message) {
-	if c.closing {
+	node := c.nodes[id]
+	if node.stopped() {
 		return
 	}
 	msg := m.Payload.(rpcMessage)
 	if msg.isReply {
+		if pending, ok := c.calls[msg.call]; ok && pending.from != node {
+			return // meant for the process that ran before a restart
+		}
 		if c.beforeReply != nil {
 			c.beforeReply(m.From, id, msg.body)
 		}
 		c.finish(msg.call, msg.body, nil)
 		return
 	}
-	node := c.nodes[id]
 	var reply any
 	var err error
 	switch args := msg.body.(type) {
@@ -304,17 +319,14 @@ func (c *Cluster) receive(id string, m Message) {
 	default:
 		panic(fmt.Sprintf("sim: unknown RPC %T", args))
 	}
-	if err != nil {
+	if err != nil || node.dead { // it may have crashed while handling this
 		return // the sender times out
 	}
 	c.network.Send(id, m.From, rpcMessage{call: msg.call, isReply: true, body: reply})
 }
 
 // transport is one node's raft.RPCTransport.
-type transport struct {
-	cluster *Cluster
-	from    string
-}
+type transport struct{ from *process }
 
 func (t transport) SendRequestVote(
 	ctx context.Context, target string, args *raft.RequestVoteArgs,
@@ -335,7 +347,7 @@ func (t transport) SendInstallSnapshot(
 }
 
 func sendTyped[Reply any](ctx context.Context, t transport, target string, args any) (*Reply, error) {
-	reply, err := t.cluster.send(ctx, t.from, target, args)
+	reply, err := t.from.cluster.send(ctx, t.from, target, args)
 	if err != nil {
 		return nil, err
 	}
@@ -343,17 +355,14 @@ func sendTyped[Reply any](ctx context.Context, t transport, target string, args 
 }
 
 // runtime is one node's raft.Runtime.
-type runtime struct {
-	cluster *Cluster
-	rng     *rand.Rand
-}
+type runtime struct{ node *process }
 
-func (r runtime) Now() time.Time       { return time.Unix(0, 0).Add(r.cluster.Now()) }
-func (r runtime) Int63n(n int64) int64 { return r.rng.Int64N(n) }
-func (r runtime) Go(fn func())         { r.cluster.start(fn) }
+func (r runtime) Now() time.Time       { return time.Unix(0, 0).Add(r.node.cluster.Now()) }
+func (r runtime) Int63n(n int64) int64 { return r.node.rng.Int64N(n) }
+func (r runtime) Go(fn func())         { r.node.cluster.start(fn) }
 
 func (r runtime) AfterFunc(d time.Duration, fn func()) raft.Timer {
-	t := &timer{cluster: r.cluster, fn: fn}
+	t := &timer{node: r.node, fn: fn}
 	t.Reset(d)
 	return t
 }
@@ -370,7 +379,7 @@ func (runtime) WithTimeout(d time.Duration) (context.Context, context.CancelFunc
 // each Reset or Stop moves to a new generation, and events of older ones do
 // nothing when they come due.
 type timer struct {
-	cluster    *Cluster
+	node       *process
 	fn         func()
 	generation uint64
 	armed      bool
@@ -380,8 +389,8 @@ func (t *timer) Reset(d time.Duration) bool {
 	wasArmed := t.Stop()
 	t.armed = true
 	generation := t.generation
-	t.cluster.scheduler.After(d, func() {
-		if t.generation != generation || t.cluster.closing {
+	t.node.cluster.scheduler.After(d, func() {
+		if t.generation != generation || t.node.stopped() {
 			return
 		}
 		t.armed = false

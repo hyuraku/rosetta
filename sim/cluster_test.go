@@ -70,12 +70,14 @@ func reelection(t *testing.T, seed uint64) electionRun {
 // docs/deterministic-simulation-testing-plan.md. RunUntil checks every event
 // for two leaders in one term.
 func TestReelectionAfterIsolatingTheLeader(t *testing.T) {
+	t.Parallel()
 	for seed := range uint64(200) {
 		reelection(t, seed)
 	}
 }
 
 func TestElectionsReplayFromTheirSeed(t *testing.T) {
+	t.Parallel()
 	var previous []string
 	for seed := range uint64(20) {
 		first, second := reelection(t, seed), reelection(t, seed)
@@ -95,7 +97,7 @@ func TestElectionsReplayFromTheirSeed(t *testing.T) {
 func TestTimerIgnoresEventsFromBeforeReset(t *testing.T) {
 	c := &Cluster{scheduler: NewScheduler()}
 	var fired []time.Duration
-	timer := runtime{cluster: c}.AfterFunc(10*time.Millisecond, func() { fired = append(fired, c.Now()) })
+	timer := runtime{&process{cluster: c}}.AfterFunc(10*time.Millisecond, func() { fired = append(fired, c.Now()) })
 	c.scheduler.After(5*time.Millisecond, func() { timer.Reset(10 * time.Millisecond) })
 	c.scheduler.After(20*time.Millisecond, func() {
 		timer.Reset(time.Millisecond)
