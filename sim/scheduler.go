@@ -1,7 +1,6 @@
 // Package sim holds the building blocks for deterministic simulation testing:
 // code that runs in virtual time, so that one seed always produces one order
-// of events. Nothing in raft/ uses it yet; see
-// docs/deterministic-simulation-testing-plan.md.
+// of events. See docs/deterministic-simulation-testing-plan.md.
 package sim
 
 import (
@@ -55,6 +54,16 @@ func (s *Scheduler) Step() bool {
 	s.now = next.at
 	next.run()
 	return true
+}
+
+// StepUntil runs the next event if it is due by deadline. Otherwise it moves the
+// clock to deadline, or leaves it if already past, and reports false.
+func (s *Scheduler) StepUntil(deadline time.Duration) bool {
+	if len(s.queue) > 0 && s.queue[0].at <= deadline {
+		return s.Step()
+	}
+	s.now = max(s.now, deadline)
+	return false
 }
 
 // Run steps until no event is waiting. It does not return if events keep

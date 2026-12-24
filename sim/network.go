@@ -54,6 +54,7 @@ type Network struct {
 	cfg       NetworkConfig
 	nodeIDs   []string // sorted; never range over handlers, map order is random
 	handlers  map[string]func(Message)
+	isolated  map[string]bool
 	lastID    uint64
 	trace     []NetworkEvent
 }
@@ -74,6 +75,7 @@ func NewNetwork(scheduler *Scheduler, seed uint64, cfg NetworkConfig) *Network {
 		rng:       rng,
 		cfg:       cfg,
 		handlers:  make(map[string]func(Message)),
+		isolated:  make(map[string]bool),
 	}
 }
 
@@ -101,10 +103,10 @@ func (n *Network) Send(from, to string, payload any) {
 	n.record(Sent, m)
 
 	// Draw both numbers for every message, dropped or not, so that changing
-	// the drop rate leaves the delays of the remaining messages alone.
+	// the drop rate or isolating a node leaves the delays of the remaining messages alone.
 	dropped := n.rng.Float64() < n.cfg.DropRate
 	delay := n.cfg.MinDelay + time.Duration(n.rng.Int64N(int64(n.cfg.MaxDelay-n.cfg.MinDelay)+1))
-	if dropped {
+	if dropped || n.isolated[from] || n.isolated[to] {
 		n.record(Dropped, m)
 		return
 	}
@@ -122,6 +124,13 @@ func (n *Network) Broadcast(from string, payload any) {
 		}
 	}
 }
+
+// Isolate drops every message sent to or from a node from now on. Messages
+// already on their way still arrive.
+func (n *Network) Isolate(id string) { n.isolated[id] = true }
+
+// Reconnect undoes Isolate.
+func (n *Network) Reconnect(id string) { delete(n.isolated, id) }
 
 // Trace returns everything that has happened to every message, in order.
 func (n *Network) Trace() []NetworkEvent {

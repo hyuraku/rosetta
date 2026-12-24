@@ -1,0 +1,360 @@
+package sim
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"time"
+
+	"rosetta/raft"
+)
+
+// applyBuffer is how many committed entries a node may deliver in one event.
+// The buffer is emptied after every event.
+const applyBuffer = 1024
+
+// ClusterConfig describes a simulated Raft cluster.
+type ClusterConfig struct {
+	NodeIDs []string
+	Network NetworkConfig
+	Timing  raft.Timing // zero fields take raft.DefaultTiming
+}
+
+// Election records that a node was seen as leader of a term for the first time.
+type Election struct {
+	At   time.Duration
+	Term int
+	Node string
+}
+
+// Cluster runs real raft.RaftNodes in virtual time. The seed decides the
+// election timeouts and what the network does, and nothing else varies.
+//
+// Raft sends each RPC from a goroutine of its own and blocks there for the
+// reply. The Cluster lets exactly one of those run at a time: it hands over
+// control, and gets it back when the goroutine finishes or starts waiting for a
+// reply. The Go runtime is therefore never left with a choice to make.
+type Cluster struct {
+	seed      uint64
+	scheduler *Scheduler
+	network   *Network
+	nodeIDs   []string // sorted
+	nodes     map[string]*raft.RaftNode
+	applyChs  map[string]chan raft.ApplyMsg
+
+	running  *task // the goroutine in control, nil when it is the caller's
+	lastCall uint64
+	calls    map[uint64]*call
+	closing  bool
+
+	events    int
+	elections []Election
+}
+
+// NewCluster starts a cluster whose nodes are all followers at time zero. Call
+// Close when done with it.
+func NewCluster(seed uint64, cfg ClusterConfig) *Cluster {
+	s := NewScheduler()
+	c := &Cluster{
+		seed:      seed,
+		scheduler: s,
+		network:   NewNetwork(s, seed, cfg.Network),
+		nodeIDs:   slices.Sorted(slices.Values(cfg.NodeIDs)),
+		nodes:     make(map[string]*raft.RaftNode),
+		applyChs:  make(map[string]chan raft.ApplyMsg),
+		calls:     make(map[uint64]*call),
+	}
+	for i, id := range c.nodeIDs {
+		c.network.Register(id, func(m Message) { c.receive(id, m) })
+		c.applyChs[id] = make(chan raft.ApplyMsg, applyBuffer)
+		// Stream 0 of the seed is the network's; each node has its own, so one
+		// node drawing more numbers does not disturb the others.
+		//nolint:gosec // G404, G115: a repeatable RNG is the point; i is small
+		rng := rand.New(rand.NewPCG(seed, uint64(i)+1))
+		node, err := raft.NewRaftNodeWithPersister(id, c.nodeIDs, transport{c, id}, c.applyChs[id], nil,
+			raft.WithTiming(cfg.Timing), raft.WithRuntime(runtime{c, rng}))
+		if err != nil {
+			panic(fmt.Sprintf("sim: start node %q: %v", id, err)) // impossible without a persister
+		}
+		c.nodes[id] = node
+	}
+	return c
+}
+
+// Now returns the virtual time.
+func (c *Cluster) Now() time.Duration { return c.scheduler.Now() }
+
+// Isolate cuts a node off from the others, without stopping it.
+func (c *Cluster) Isolate(id string) { c.network.Isolate(id) }
+
+// Reconnect undoes Isolate.
+func (c *Cluster) Reconnect(id string) { c.network.Reconnect(id) }
+
+// Elections returns every election won so far, in order.
+func (c *Cluster) Elections() []Election { return slices.Clone(c.elections) }
+
+// NetworkTrace returns everything the network has done, in order, as text that
+// can be compared between runs.
+func (c *Cluster) NetworkTrace() []string {
+	var lines []string
+	for _, e := range c.network.trace {
+		lines = append(lines, e.String())
+	}
+	return lines
+}
+
+// RunUntil runs events until done reports true, or for at most limit of virtual
+// time, and returns whether done was reached. It checks the election history
+// after every event and stops at the first violation.
+func (c *Cluster) RunUntil(limit time.Duration, done func() bool) (bool, error) {
+	deadline := c.Now() + limit
+	for !done() {
+		if !c.scheduler.StepUntil(deadline) {
+			return false, nil
+		}
+		c.events++
+		c.observe()
+		if err := CheckElectionSafety(c.elections); err != nil {
+			return false, fmt.Errorf("seed %d, event %d, at %v: %w", c.seed, c.events, c.Now(), err)
+		}
+	}
+	return true, nil
+}
+
+// Close lets every outstanding RPC time out and stops the nodes, so that no
+// goroutine is left behind.
+func (c *Cluster) Close() {
+	c.closing = true
+	c.scheduler.Run() // finite: timers no longer fire and RPCs fail at once
+	for _, id := range c.nodeIDs {
+		c.nodes[id].Kill()
+	}
+}
+
+// observe brings the election history up to date and empties the apply channels.
+func (c *Cluster) observe() {
+	for _, id := range c.nodeIDs {
+		term, isLeader := c.nodes[id].GetState()
+		if isLeader && !slices.ContainsFunc(c.elections, func(e Election) bool {
+			return e.Term == term && e.Node == id
+		}) {
+			c.elections = append(c.elections, Election{At: c.Now(), Term: term, Node: id})
+		}
+		for len(c.applyChs[id]) > 0 {
+			<-c.applyChs[id]
+		}
+	}
+}
+
+// task is a goroutine that runs only between a receive on resume and a send on
+// yield.
+type task struct {
+	resume, yield chan struct{}
+}
+
+// start schedules fn to run as a task, at this instant but not before the
+// current event ends: raft starts goroutines while holding its locks.
+func (c *Cluster) start(fn func()) {
+	c.scheduler.After(0, func() {
+		t := &task{resume: make(chan struct{}), yield: make(chan struct{})}
+		go func() {
+			<-t.resume
+			fn()
+			t.yield <- struct{}{}
+		}()
+		c.switchTo(t)
+	})
+}
+
+// switchTo gives control to t until it finishes or parks.
+func (c *Cluster) switchTo(t *task) {
+	c.running = t
+	t.resume <- struct{}{}
+	<-t.yield
+	c.running = nil
+}
+
+// park gives control back to the scheduler until something switches to t.
+func (t *task) park() {
+	t.yield <- struct{}{}
+	<-t.resume
+}
+
+// call is an RPC whose sender is parked waiting for it.
+type call struct {
+	sender *task
+	reply  any
+	err    error
+}
+
+// rpcMessage is the payload of a request or of its reply.
+type rpcMessage struct {
+	call    uint64
+	isReply bool
+	body    any // a pointer to one of raft's Args or Reply types
+}
+
+// String prints the content rather than the pointer, which differs every run.
+func (m rpcMessage) String() string {
+	body, err := json.Marshal(m.body)
+	if err != nil {
+		panic(fmt.Sprintf("sim: marshal %T: %v", m.body, err))
+	}
+	return fmt.Sprintf("call=%d %T %s", m.call, m.body, body)
+}
+
+// send performs one RPC from the running task, parking it until the reply
+// arrives or the deadline passes.
+func (c *Cluster) send(ctx context.Context, from, to string, args any) (any, error) {
+	if c.closing {
+		return nil, context.Canceled
+	}
+	if c.running == nil {
+		panic("sim: an RPC must be sent from a goroutine started by raft")
+	}
+	timeout, ok := ctx.Value(timeoutKey{}).(time.Duration)
+	if !ok {
+		panic("sim: the RPC context does not come from the simulated runtime")
+	}
+	c.lastCall++
+	id := c.lastCall
+	pending := &call{sender: c.running}
+	c.calls[id] = pending
+	c.network.Send(from, to, rpcMessage{call: id, body: args})
+	c.scheduler.After(timeout, func() { c.finish(id, nil, context.DeadlineExceeded) })
+	pending.sender.park()
+	return pending.reply, pending.err
+}
+
+// finish resumes the sender of a call, unless it already has its answer.
+func (c *Cluster) finish(id uint64, reply any, err error) {
+	pending, ok := c.calls[id]
+	if !ok {
+		return
+	}
+	delete(c.calls, id)
+	pending.reply, pending.err = reply, err
+	c.switchTo(pending.sender)
+}
+
+// receive handles a message delivered to a node.
+func (c *Cluster) receive(id string, m Message) {
+	if c.closing {
+		return
+	}
+	msg := m.Payload.(rpcMessage)
+	if msg.isReply {
+		c.finish(msg.call, msg.body, nil)
+		return
+	}
+	node := c.nodes[id]
+	var reply any
+	var err error
+	switch args := msg.body.(type) {
+	case *raft.RequestVoteArgs:
+		r := &raft.RequestVoteReply{}
+		reply, err = r, node.RequestVote(args, r)
+	case *raft.AppendEntriesArgs:
+		r := &raft.AppendEntriesReply{}
+		reply, err = r, node.AppendEntries(args, r)
+	case *raft.InstallSnapshotArgs:
+		r := &raft.InstallSnapshotReply{}
+		node.GetRaftState().InstallSnapshot(args, r)
+		reply = r
+	default:
+		panic(fmt.Sprintf("sim: unknown RPC %T", args))
+	}
+	if err != nil {
+		return // the sender times out
+	}
+	c.network.Send(id, m.From, rpcMessage{call: msg.call, isReply: true, body: reply})
+}
+
+// transport is one node's raft.RPCTransport.
+type transport struct {
+	cluster *Cluster
+	from    string
+}
+
+func (t transport) SendRequestVote(
+	ctx context.Context, target string, args *raft.RequestVoteArgs,
+) (*raft.RequestVoteReply, error) {
+	return sendTyped[raft.RequestVoteReply](ctx, t, target, args)
+}
+
+func (t transport) SendAppendEntries(
+	ctx context.Context, target string, args *raft.AppendEntriesArgs,
+) (*raft.AppendEntriesReply, error) {
+	return sendTyped[raft.AppendEntriesReply](ctx, t, target, args)
+}
+
+func (t transport) SendInstallSnapshot(
+	ctx context.Context, target string, args *raft.InstallSnapshotArgs,
+) (*raft.InstallSnapshotReply, error) {
+	return sendTyped[raft.InstallSnapshotReply](ctx, t, target, args)
+}
+
+func sendTyped[Reply any](ctx context.Context, t transport, target string, args any) (*Reply, error) {
+	reply, err := t.cluster.send(ctx, t.from, target, args)
+	if err != nil {
+		return nil, err
+	}
+	return reply.(*Reply), nil
+}
+
+// runtime is one node's raft.Runtime.
+type runtime struct {
+	cluster *Cluster
+	rng     *rand.Rand
+}
+
+func (r runtime) Now() time.Time       { return time.Unix(0, 0).Add(r.cluster.Now()) }
+func (r runtime) Int63n(n int64) int64 { return r.rng.Int64N(n) }
+func (r runtime) Go(fn func())         { r.cluster.start(fn) }
+
+func (r runtime) AfterFunc(d time.Duration, fn func()) raft.Timer {
+	t := &timer{cluster: r.cluster, fn: fn}
+	t.Reset(d)
+	return t
+}
+
+type timeoutKey struct{}
+
+// WithTimeout only records the timeout; Cluster.send enforces it in virtual
+// time. A real deadline would make the outcome depend on the machine's speed.
+func (runtime) WithTimeout(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithCancel(context.WithValue(context.Background(), timeoutKey{}, d))
+}
+
+// timer is a virtual time.AfterFunc. The scheduler cannot cancel an event, so
+// each Reset or Stop moves to a new generation, and events of older ones do
+// nothing when they come due.
+type timer struct {
+	cluster    *Cluster
+	fn         func()
+	generation uint64
+	armed      bool
+}
+
+func (t *timer) Reset(d time.Duration) bool {
+	wasArmed := t.Stop()
+	t.armed = true
+	generation := t.generation
+	t.cluster.scheduler.After(d, func() {
+		if t.generation != generation || t.cluster.closing {
+			return
+		}
+		t.armed = false
+		t.fn()
+	})
+	return wasArmed
+}
+
+func (t *timer) Stop() bool {
+	wasArmed := t.armed
+	t.armed = false
+	t.generation++
+	return wasArmed
+}

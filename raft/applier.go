@@ -26,7 +26,15 @@ package raft
 // holder and any number of notifications collapse into one wake-up — which is
 // all that is needed, because the applier drains everything that is applicable
 // each time it wakes.
+//
+// An event-driven node (Runtime) has no applier loop to wake, so each
+// notification spawns one drain. Its Runtime runs them one at a time, which
+// keeps the single-writer rule.
 func (rs *RaftState) notifyApplierLocked() {
+	if rs.runtime != nil {
+		rs.spawn(func() { rs.drainApplyWork() })
+		return
+	}
 	select {
 	case rs.applyNotify <- struct{}{}:
 	default:
@@ -105,25 +113,33 @@ func (rs *RaftState) takeApplyWork() (snapshot *ApplyMsg, commands []ApplyMsg) {
 // KNOWN_ISSUES.md R3/R5).
 func (rs *RaftState) applier() {
 	for {
-		for {
-			snapshot, commands := rs.takeApplyWork()
-			if snapshot == nil && len(commands) == 0 {
-				break
-			}
-			if snapshot != nil && !rs.sendApply(snapshot) {
-				return
-			}
-			for i := range commands {
-				if !rs.sendApply(&commands[i]) {
-					return
-				}
-			}
+		if !rs.drainApplyWork() {
+			return
 		}
 
 		select {
 		case <-rs.stopCh:
 			return
 		case <-rs.applyNotify:
+		}
+	}
+}
+
+// drainApplyWork delivers everything applicable, including what becomes so while
+// it is sending. It reports false if Stop cut it short.
+func (rs *RaftState) drainApplyWork() bool {
+	for {
+		snapshot, commands := rs.takeApplyWork()
+		if snapshot == nil && len(commands) == 0 {
+			return true
+		}
+		if snapshot != nil && !rs.sendApply(snapshot) {
+			return false
+		}
+		for i := range commands {
+			if !rs.sendApply(&commands[i]) {
+				return false
+			}
 		}
 	}
 }

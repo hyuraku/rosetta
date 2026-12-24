@@ -1,6 +1,6 @@
 # Raft論文実装状況比較
 
-> 最終検証: 2026-09-07 against commit `61daab8`
+> 最終検証: 2026-09-07 against commit `61daab8`（選挙タイマーの抜粋のみ 2026-12-24、`19d50b4` の上の変更に対して更新）
 
 本ドキュメントは [Raft論文](https://raft.github.io/raft.pdf) の内容と rosetta プロジェクトの実装状況を比較したものです。本プロジェクトは学習目的の実装であり、既知の安全性違反は `KNOWN_ISSUES.md`（`docs/safety-review-2026-07-07.md` および `docs/raft-audit-2026-09-06.md` の再監査結果を反映した現在のステータス表）に集約されています。
 
@@ -45,16 +45,16 @@ const (
     Leader
 )
 
-// raft/state.go:627-643 - リセット時に再ランダム化（R16: raft.Timing 経由、
+// raft/state.go:636-651 - リセット時に再ランダム化（R16: raft.Timing 経由、
 // 既定は electionTimeoutBaseMs/electionTimeoutJitterMs＝150-300ms のまま不変）
 func (rs *RaftState) resetElectionTimerLocked() {
     rs.electionTimeout = rs.randomElectionTimeoutLocked()
     rs.electionTimer.Reset(rs.electionTimeout)
-    rs.lastHeartbeat = time.Now()
+    rs.lastHeartbeat = rs.now()
 }
 
 func (rs *RaftState) randomElectionTimeoutLocked() time.Duration {
-    jitter := time.Duration(rand.Int63n(int64(rs.timing.ElectionTimeoutJitter)))
+    jitter := time.Duration(rs.int63n(int64(rs.timing.ElectionTimeoutJitter)))
     return rs.timing.ElectionTimeoutBase + jitter
 }
 ```

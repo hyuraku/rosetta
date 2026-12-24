@@ -1,8 +1,8 @@
 # 決定論的シミュレーションテスト（DST）の実装計画
 
-> Last verified: 2026-12-24 against commit `754a610`（Step 2 はこのコミットの上の変更）
+> Last verified: 2026-12-24 against commit `19d50b4`（Step 3 はこのコミットの上の変更）
 >
-> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3〜6 は未実装で、Raft にはまだ接続していない。
+> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4〜6 は未実装。
 
 Rosetta の Raft 実装で、通信の遅延やノードの停止が特定の順序で重なったときの挙動を検証する。同じコード、初期状態、設定、乱数の seed で実行すると、同じ順序でイベントが起き、同じステップで失敗を再現できることを目指す。
 
@@ -30,6 +30,8 @@ A から B と C に Ping を送り、受信側が Pong を返す。各メッセ
 ## Step 3　Raft のリーダー選挙
 
 [Timing](../raft/timing.go) は選挙やハートビートの間隔を設定する。[RaftNode](../raft/node.go) は実時間の ticker を、[RaftState](../raft/state.go) はタイマーを使っている。シミュレーション時は選挙のタイムアウト、ハートビート、投票 RPC の応答をイベントとして処理し、既存の選挙ロジックを呼び出す。乱数による選挙期限の決定と、タイマーを再設定したときの古いイベントの無効化も制御する。
+
+実装では、時刻・乱数・タイマー・goroutine の起動・RPC の期限を `raft.Runtime` として差し替える。投票や複製の goroutine は同時に1つだけ動かし、RPC の応答待ちになったら制御をスケジューラーへ返す。チャネルで待つイベントループ（`RaftNode.run`）と applier は、シミュレーション時には起動せず、同じハンドラーをイベントから呼ぶ。そのため、この2つのループ自体は検証の対象外である。
 
 **完了条件**　3ノードで初回選挙とリーダー隔離後の再選挙を再現する。選出履歴を term ごとに記録し、同じ term で異なる2ノードがリーダーに選ばれたら、その場で失敗とする。
 
