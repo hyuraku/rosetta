@@ -1,8 +1,8 @@
 # 決定論的シミュレーションテスト（DST）の実装計画
 
-> Last verified: 2026-12-24 against commit `1ea216c`（Step 1 はこのコミットの上の変更）
+> Last verified: 2026-12-24 against commit `754a610`（Step 2 はこのコミットの上の変更）
 >
-> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go) に実装済み。Step 2〜6 は未実装で、Raft にはまだ接続していない。
+> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3〜6 は未実装で、Raft にはまだ接続していない。
 
 Rosetta の Raft 実装で、通信の遅延やノードの停止が特定の順序で重なったときの挙動を検証する。同じコード、初期状態、設定、乱数の seed で実行すると、同じ順序でイベントが起き、同じステップで失敗を再現できることを目指す。
 
