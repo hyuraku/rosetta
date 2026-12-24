@@ -1,0 +1,61 @@
+name: Simulation
+
+# 決定論的シミュレーション（sim/）を、毎晩新しい範囲の seed で実行する。
+# PR では ci.yml の go test ./... が少数の seed を実行する。
+# 失敗の再現手順は CONTRIBUTING.md の "Simulation failures" にある。
+
+on:
+  schedule:
+    - cron: '17 18 * * *' # 03:17 JST
+  workflow_dispatch:
+    inputs:
+      start:
+        description: First seed (empty = a range no scheduled run has used)
+        default: ''
+      seeds:
+        description: Seeds per scenario
+        default: '100000'
+      lose_saves:
+        description: Break the disks on purpose, to check that a failure is reported
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  explore:
+    name: Explore seeds
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SIM_REPORT: ${{ github.workspace }}/sim-reports
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: .go-version
+
+      - name: Explore
+        env:
+          START: ${{ inputs.start }}
+          SEEDS: ${{ inputs.seeds || '100000' }}
+          LOSE_SAVES: ${{ inputs.lose_saves || 'false' }}
+        run: |
+          start="${START:-$((GITHUB_RUN_NUMBER * SEEDS))}"
+          echo "seeds $start to $((start + SEEDS - 1))" | tee -a "$GITHUB_STEP_SUMMARY"
+          go test ./sim -run '^TestExplore$' -count=1 -timeout=40m \
+            -sim.start="$start" -sim.seeds="$SEEDS" -sim.lose-saves="$LOSE_SAVES"
+
+      - name: Keep failure reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-reports
+          path: sim-reports
+          if-no-files-found: ignore
+          retention-days: 90
