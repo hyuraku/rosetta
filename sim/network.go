@@ -132,6 +132,12 @@ func (n *Network) Isolate(id string) { n.isolated[id] = true }
 // Reconnect undoes Isolate.
 func (n *Network) Reconnect(id string) { delete(n.isolated, id) }
 
+// Heal reconnects every node and stops dropping messages. Delays stay.
+func (n *Network) Heal() {
+	clear(n.isolated)
+	n.cfg.DropRate = 0
+}
+
 // Trace returns everything that has happened to every message, in order.
 func (n *Network) Trace() []NetworkEvent {
 	return slices.Clone(n.trace)

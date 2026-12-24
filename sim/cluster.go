@@ -3,6 +3,7 @@ package sim
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -17,7 +18,9 @@ const applyBuffer = 1024
 
 // ClusterConfig describes a simulated Raft cluster.
 type ClusterConfig struct {
-	NodeIDs []string
+	NodeIDs []string // the voters
+	// Joining nodes run, but are not members until the leader adds them.
+	Joining []string
 	Network NetworkConfig
 	Timing  raft.Timing // zero fields take raft.DefaultTiming
 }
@@ -27,6 +30,16 @@ type Election struct {
 	At   time.Duration
 	Term int
 	Node string
+}
+
+// Applied records that a node delivered a committed log entry to its state
+// machine.
+type Applied struct {
+	At      time.Duration
+	Node    string
+	Index   int
+	Term    int
+	Command string
 }
 
 // Cluster runs real raft.RaftNodes in virtual time. The seed decides the
@@ -40,7 +53,7 @@ type Cluster struct {
 	seed      uint64
 	scheduler *Scheduler
 	network   *Network
-	nodeIDs   []string // sorted
+	nodeIDs   []string // sorted, joining nodes included
 	nodes     map[string]*raft.RaftNode
 	applyChs  map[string]chan raft.ApplyMsg
 
@@ -51,17 +64,22 @@ type Cluster struct {
 
 	events    int
 	elections []Election
+	applied   []Applied
+
+	// beforeReply, if set, runs just before a reply reaches the node that is
+	// waiting for it, so a test can squeeze something in between.
+	beforeReply func(from, to string, reply any)
 }
 
 // NewCluster starts a cluster whose nodes are all followers at time zero. Call
 // Close when done with it.
-func NewCluster(seed uint64, cfg ClusterConfig) *Cluster {
+func NewCluster(seed uint64, cfg *ClusterConfig) *Cluster {
 	s := NewScheduler()
 	c := &Cluster{
 		seed:      seed,
 		scheduler: s,
 		network:   NewNetwork(s, seed, cfg.Network),
-		nodeIDs:   slices.Sorted(slices.Values(cfg.NodeIDs)),
+		nodeIDs:   slices.Sorted(slices.Values(slices.Concat(cfg.NodeIDs, cfg.Joining))),
 		nodes:     make(map[string]*raft.RaftNode),
 		applyChs:  make(map[string]chan raft.ApplyMsg),
 		calls:     make(map[uint64]*call),
@@ -73,7 +91,7 @@ func NewCluster(seed uint64, cfg ClusterConfig) *Cluster {
 		// node drawing more numbers does not disturb the others.
 		//nolint:gosec // G404, G115: a repeatable RNG is the point; i is small
 		rng := rand.New(rand.NewPCG(seed, uint64(i)+1))
-		node, err := raft.NewRaftNodeWithPersister(id, c.nodeIDs, transport{c, id}, c.applyChs[id], nil,
+		node, err := raft.NewRaftNodeWithPersister(id, cfg.NodeIDs, transport{c, id}, c.applyChs[id], nil,
 			raft.WithTiming(cfg.Timing), raft.WithRuntime(runtime{c, rng}))
 		if err != nil {
 			panic(fmt.Sprintf("sim: start node %q: %v", id, err)) // impossible without a persister
@@ -92,6 +110,20 @@ func (c *Cluster) Isolate(id string) { c.network.Isolate(id) }
 // Reconnect undoes Isolate.
 func (c *Cluster) Reconnect(id string) { c.network.Reconnect(id) }
 
+// Heal reconnects every node and stops dropping messages.
+func (c *Cluster) Heal() { c.network.Heal() }
+
+// Propose asks a node to append a command, and returns the index and term it
+// was given. It reports false if the node does not believe it is the leader. An
+// accepted command may still be lost.
+func (c *Cluster) Propose(node, command string) (index, term int, accepted bool) {
+	index, term, isLeader, err := c.nodes[node].Start(command)
+	return index, term, isLeader && err == nil
+}
+
+// Applied returns every log entry applied by any node so far, in order.
+func (c *Cluster) Applied() []Applied { return slices.Clone(c.applied) }
+
 // Elections returns every election won so far, in order.
 func (c *Cluster) Elections() []Election { return slices.Clone(c.elections) }
 
@@ -106,8 +138,8 @@ func (c *Cluster) NetworkTrace() []string {
 }
 
 // RunUntil runs events until done reports true, or for at most limit of virtual
-// time, and returns whether done was reached. It checks the election history
-// after every event and stops at the first violation.
+// time, and returns whether done was reached. It checks the election and apply
+// histories after every event and stops at the first violation.
 func (c *Cluster) RunUntil(limit time.Duration, done func() bool) (bool, error) {
 	deadline := c.Now() + limit
 	for !done() {
@@ -116,7 +148,7 @@ func (c *Cluster) RunUntil(limit time.Duration, done func() bool) (bool, error) 
 		}
 		c.events++
 		c.observe()
-		if err := CheckElectionSafety(c.elections); err != nil {
+		if err := errors.Join(CheckElectionSafety(c.elections), CheckStateMachineSafety(c.applied)); err != nil {
 			return false, fmt.Errorf("seed %d, event %d, at %v: %w", c.seed, c.events, c.Now(), err)
 		}
 	}
@@ -133,7 +165,7 @@ func (c *Cluster) Close() {
 	}
 }
 
-// observe brings the election history up to date and empties the apply channels.
+// observe brings both histories up to date, which empties the apply channels.
 func (c *Cluster) observe() {
 	for _, id := range c.nodeIDs {
 		term, isLeader := c.nodes[id].GetState()
@@ -143,7 +175,10 @@ func (c *Cluster) observe() {
 			c.elections = append(c.elections, Election{At: c.Now(), Term: term, Node: id})
 		}
 		for len(c.applyChs[id]) > 0 {
-			<-c.applyChs[id]
+			msg := <-c.applyChs[id]
+			c.applied = append(c.applied, Applied{
+				At: c.Now(), Node: id, Index: msg.CommandIndex, Term: msg.CommandTerm, Command: fmt.Sprint(msg.Command),
+			})
 		}
 	}
 }
@@ -246,6 +281,9 @@ func (c *Cluster) receive(id string, m Message) {
 	}
 	msg := m.Payload.(rpcMessage)
 	if msg.isReply {
+		if c.beforeReply != nil {
+			c.beforeReply(m.From, id, msg.body)
+		}
 		c.finish(msg.call, msg.body, nil)
 		return
 	}

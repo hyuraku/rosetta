@@ -1,8 +1,8 @@
 # 決定論的シミュレーションテスト（DST）の実装計画
 
-> Last verified: 2026-12-24 against commit `19d50b4`（Step 3 はこのコミットの上の変更）
+> Last verified: 2026-12-24 against commit `1efa7fb`（Step 4 はこのコミットの上の変更）
 >
-> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4〜6 は未実装。
+> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4 は [`sim/replication_test.go`](../sim/replication_test.go) のシナリオと、`sim/invariants.go` の適用履歴の判定として実装済み。Step 5〜6 は未実装。
 
 Rosetta の Raft 実装で、通信の遅延やノードの停止が特定の順序で重なったときの挙動を検証する。同じコード、初期状態、設定、乱数の seed で実行すると、同じ順序でイベントが起き、同じステップで失敗を再現できることを目指す。
 
@@ -41,7 +41,9 @@ A から B と C に Ping を送り、受信側が Pong を返す。各メッセ
 
 **完了条件**　全ノードの適用履歴を照合し、同じログ位置に異なるコマンドが適用されたら失敗とする。通信の回復後は、シナリオで定めた仮想時間内に全ノードが多数派で確定したコマンドを適用する。
 
-追加課題として [KNOWN_ISSUES.md の R22](../KNOWN_ISSUES.md) を扱う。新規参加ノード（learner）が複製に応答するたびに、その応答が届く直前に次の書き込みを入れる。書き込みが続く間は昇格が遅れ、止めると昇格する経過を記録する。
+**検出できないこと**　リーダーを1回隔離するだけのシナリオなので、前の term のエントリを複製数だけで確定してしまう誤り（論文 §5.4.2、Figure 8）は、`raft/rpc.go` の `updateCommitIndex` にわざと入れても見つからない。リーダーの交代を何度も重ねるシナリオが要る。Step 5 の停止と再起動で扱う。
+
+追加課題として [KNOWN_ISSUES.md の R22](../KNOWN_ISSUES.md) を扱う。新規参加ノード（learner）が複製に応答するたびに、その応答が届く直前に次の書き込みを入れる。書き込みが続く間は昇格が遅れ、止めると昇格する経過を記録する。`TestLearnerPromotionStarvesUnderWrites` が現状の挙動として固定しており、R22 を直したらこのテストの前半を書き換える。
 
 ## Step 5　仮想ディスクとクラッシュ復旧
 

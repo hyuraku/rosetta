@@ -14,13 +14,25 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-var threeNodes = ClusterConfig{
+var threeNodes = &ClusterConfig{
 	NodeIDs: []string{"A", "B", "C"},
 	Network: NetworkConfig{
 		MinDelay: time.Millisecond,
 		MaxDelay: 20 * time.Millisecond,
 		DropRate: 0.05,
 	},
+}
+
+// mustReach runs c until done, and fails the test on a violation or after limit.
+func mustReach(t *testing.T, c *Cluster, what string, limit time.Duration, done func() bool) {
+	t.Helper()
+	ok, err := c.RunUntil(limit, done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatalf("seed %d: no %s within %v; elections: %v", c.seed, what, limit, c.Elections())
+	}
 }
 
 type electionRun struct {
@@ -36,13 +48,7 @@ func reelection(t *testing.T, seed uint64) electionRun {
 	defer c.Close()
 	run := func(what string, limit time.Duration, done func() bool) {
 		t.Helper()
-		ok, err := c.RunUntil(limit, done)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			t.Fatalf("seed %d: no %s within %v; elections: %v", seed, what, limit, c.Elections())
-		}
+		mustReach(t, c, what, limit, done)
 	}
 
 	run("first leader", 10*time.Second, func() bool { return len(c.elections) > 0 })
