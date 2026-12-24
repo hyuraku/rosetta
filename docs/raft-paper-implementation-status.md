@@ -1,6 +1,6 @@
 # Raft論文実装状況比較
 
-> 最終検証: 2026-09-07 against commit `61daab8`（選挙タイマーの抜粋のみ 2026-12-24、`19d50b4` の上の変更に対して更新）
+> 最終検証: 2026-09-07 against commit `61daab8`（選挙タイマーの抜粋は 2026-12-24、`19d50b4` の上の変更に対して、no-op の再試行（R27）は同日、`50fc1fa` の上の変更に対して更新）
 
 本ドキュメントは [Raft論文](https://raft.github.io/raft.pdf) の内容と rosetta プロジェクトの実装状況を比較したものです。本プロジェクトは学習目的の実装であり、既知の安全性違反は `KNOWN_ISSUES.md`（`docs/safety-review-2026-07-07.md` および `docs/raft-audit-2026-09-06.md` の再監査結果を反映した現在のステータス表）に集約されています。
 
@@ -215,7 +215,7 @@ type Persister interface {
 **リーダー自身の追記経路**（commit `ffc2926` で C3 を解消）:
 - 追記本体は `appendEntryLocked`（`rs.mu` 保持が前提）に切り出されている。persist に失敗したら追記をロールバックし（メモリとディスクを一致させる）、エラーを返す（`raft/log.go:100-118`）。`AppendLogEntry`（`:120-129`）はこれをロック取得付きで包んだもの
 - `TruncateLogAfter` は `error` を返す。persist に失敗したら切り詰め前のログを復元する（`raft/log.go:215-232`）
-- 当選時 no-op（`appendNoOpLocked`）も同じ `appendEntryLocked` を使い、persist 失敗時はロールバック。no-op を失っても安全側で、current-term のエントリがコミットされるまで読み取りが `ErrNoCurrentTermCommit` を返し続けるだけ（`raft/noop.go:48-54`）
+- 当選時 no-op（`appendNoOpLocked`）も同じ `appendEntryLocked` を使い、persist 失敗時はロールバック。no-op を失っても安全側で、current-term のエントリがコミットされるまで読み取りが `ErrNoCurrentTermCommit` を返し続けるだけ。リーダーは tick ごとに `retryNoOpLocked` で追記を再試行するので、ディスクが回復すれば書き込みを待たずに復旧する（`raft/noop.go`。R27 解消）
 - `RaftNode.Start` はエラーを返し、KV 層はタイムアウトを待たずに操作を失敗させる（`raft/node.go:94-119`）。leader 判定と追記は `RaftState.Start` の単一 `rs.mu` 臨界区間で行われる（R1 解消・`2c26b9a`）
 
 **snapshot 経路のロールバックと世代検証**（commit `0695b95` で R3 を解消）:
@@ -505,7 +505,7 @@ no-op エントリは適用ループで実行スキップされますが `lastAp
 - リース方式にあったクロック依存・過半数喪失時の step-down 欠如がなくなりました。孤立した旧リーダーは `confirmLeadership` が過半数 ACK を得られず `ErrLeadershipNotConfirmed` を返し、stale 値を返しません。より高い term を見たら `stepDown` します。D1/D2 解消（commit `b3b21a4`）。see ../KNOWN_ISSUES.md (D1, D2)
 - 当選時 no-op（`becomeLeader`）により、新リーダーは前任 term のコミット済みエントリを advance してから読みを許可します。D3 解消（commit `60fd631`）。see ../KNOWN_ISSUES.md (D3)
 
-**残る性質（安全性の穴ではない）**: 選挙直後、no-op がコミットされるまでの短時間は `ErrNoCurrentTermCommit` を返します（no-op の保存に失敗した場合は、次の書き込みまで続きます。R27、未修正）。これは安全のための待ちであり、レイテンシ上の性質です。読み取りは線形化されており、グループ R の監査由来 ID はすべて閉じています（フォローアップ R21–R26 は未対応）が、本プロジェクトは教育用途であり、監査されていない経路が無いことまでは保証しません。
+**残る性質（安全性の穴ではない）**: 選挙直後、no-op がコミットされるまでの短時間は `ErrNoCurrentTermCommit` を返します（no-op の保存に失敗した場合は、tick ごとの再試行が成功するまで続きます。R27 解消）。これは安全のための待ちであり、レイテンシ上の性質です。読み取りは線形化されており、グループ R の監査由来 ID はすべて閉じています（フォローアップ R21–R26 は未対応）が、本プロジェクトは教育用途であり、監査されていない経路が無いことまでは保証しません。
 
 ---
 
