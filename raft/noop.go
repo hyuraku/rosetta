@@ -43,12 +43,31 @@ func (rs *RaftState) becomeLeader() {
 // own log and then vanish on restart, and it would let a ReadIndex query serve
 // state that is not durably committed. Losing the no-op is safe — reads keep
 // failing with ErrNoCurrentTermCommit until some current-term entry commits, and
-// leadership itself does not depend on it — so the failure is logged and
-// becomeLeader continues.
+// leadership itself does not depend on it — so the failure is logged,
+// becomeLeader continues, and retryNoOpLocked tries again on the next tick.
 func (rs *RaftState) appendNoOpLocked() {
 	index := rs.lastAbsLogIndex() + 1
 	if _, err := rs.appendEntryLocked(NoOpCommand, entryTypeNoOp); err != nil {
 		rs.logger.Printf("appendNoOp: persist failed, rolled back no-op at index %d; "+
 			"reads stay unavailable until a current-term entry commits: %v", index, err)
+	}
+}
+
+// retryNoOpLocked appends the no-op that becomeLeader failed to persist.
+// Callers must hold rs.mu and be the leader. Without it nothing would commit
+// until a client happened to write (KNOWN_ISSUES.md R27).
+//
+// Terms never decrease along the log, so a last entry of an older term means the
+// log holds no entry of the current one. Any current-term entry does the no-op's
+// job, a client command included, and none is added then.
+//
+// It runs on every tick, so a failure is not logged: appendNoOpLocked has already
+// reported the first one, and a broken disk would repeat it 20 times a second.
+func (rs *RaftState) retryNoOpLocked() {
+	if rs.lastAbsLogTerm() == rs.persistent.CurrentTerm {
+		return
+	}
+	if index, err := rs.appendEntryLocked(NoOpCommand, entryTypeNoOp); err == nil {
+		rs.logger.Printf("retryNoOp: persisted the no-op at index %d after an earlier failure", index)
 	}
 }

@@ -23,9 +23,9 @@
 
 | 状態 | 件数 |
 |---|---|
-| ✅ FIXED | 40（A1–A8, B1, B2, B3, C1, C2, C3, C4, D1, D2, D3, D4, D5, E1, E2, R1, R2, R3, R4, R5, R6, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20） |
+| ✅ FIXED | 41（A1–A8, B1, B2, B3, C1, C2, C3, C4, D1, D2, D3, D4, D5, E1, E2, R1, R2, R3, R4, R5, R6, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R27） |
 | 🟠 PARTIAL | 0 |
-| ❌ UNFIXED | 7（グループ R フォローアップ: R21–R27。すべて P3、安全性性質の違反ではなく liveness／資源／テストの項目） |
+| ❌ UNFIXED | 6（グループ R フォローアップ: R21–R26。すべて P3、安全性性質の違反ではなく liveness／資源／テストの項目） |
 
 **実用上の含意**: ログ圧縮（グループ A）の受信側 §7 保持ルール（A7）は解消済みで、圧縮を
 有効にしても分岐 suffix を無条件保持することはない。2026-09-06 の再監査で見つかった snapshot
@@ -143,7 +143,7 @@ R1–R18 はいずれも `go test ./...`／`go test -race ./...` が green の�
 R7・R8 は監査に存在しない（欠番ではなく、そもそも採番されていない）。
 R21–R26 は 2026-09-07 の R20 実装・審査（PR #33）で見つかったフォローアップで、いずれも P3・
 未対応。`go test`／`-race` では R21 の不安定失敗を除いて検出されない。
-R27 は 2026-12-24 に決定論的シミュレーション（`sim/`）で見つかった項目で、これも P3・未対応。
+R27 は 2026-12-24 に決定論的シミュレーション（`sim/`）で見つかった項目（P3）で、修正済み。
 
 | ID | 概要 | 優先度 | 状態 | 根拠（現コード）/ 監査参照 |
 |---|---|---|---|---|
@@ -171,7 +171,7 @@ R27 は 2026-12-24 に決定論的シミュレーション（`sim/`）で見つ�
 | R24 | InstallSnapshot の送信は `replicateToPeer` → `sendSnapshotToPeer` の中で行われ、その peer の replication slot（`LeaderState.inFlight`、`499c4b8`）を転送完了まで占有する。転送中その peer には AppendEntries（heartbeat と commit index の更新）が一切届かない。受信側は chunk ごとに `becomeFollowerLocked` で選挙タイマーを再始動するので転送が進んでいる限り選挙は起きないが、chunk の間隔が election timeout を超えると heartbeat の代わりが無く立候補しうる。ReadIndex の確認 heartbeat（`confirmLeadership`）は slot の外なので読み取りには影響しない | P3 | ❌ UNFIXED | 対策候補: snapshot 転送用の専用 slot（AppendEntries と snapshot を peer ごとに別の in-flight フラグにする）か、chunk 間に heartbeat を挟む。「peer ごとに 1 本」の直列化と `MatchIndex`/`NextIndex` の単調性（`499c4b8`）を壊さないこと |
 | R25 | InstallSnapshot 受信側の `pendingChunks`（`raft/state.go:182`、`snapshotAssembly`）は payload 全体をメモリに蓄積し、サイズ上限も idle timeout も無い。破棄されるのは term／leader の変化、leader による offset 0 からの再開、snapshot が適用済み以下になった場合、停止時の 4 つだけ（`discardSnapshotAssemblyLocked` の呼び出し元）。同じ leader・同じ term のまま転送が途中で止まると部分 payload を保持し続ける。同一クラスタ内で leader を偽装できない前提では資源の項目であり安全性の項目ではない。送信側のピークメモリも payload 1 本分（R15 の既知の制限） | P3 | ❌ UNFIXED | 対策候補: 最後の chunk を受けた時刻を `snapshotAssembly` に持ち、election timeout の数倍を超えたら破棄。上限は `MaxRaftState` 由来の期待 snapshot サイズを目安にする。`docs/log-compaction.md` の Streaming 節（TODO.md 項目 1 の Follow-up）と同じ問題群 |
 | R26 | `AppendEntries`（`raft/rpc.go:204-208`）は冒頭の `becomeFollowerLocked` で term 変更の persist に失敗すると `Success=false` を返すが、`ConflictIndex`/`ConflictTerm` を設定しない（ゼロ値のまま）。leader 側の `handleReplicationConflict`（`:783`）は `ConflictTerm == -1` 以外を「衝突 term」として扱い、term 0 のエントリは存在しないので `NextIndex = ConflictIndex = 0` → 下限 1 に丸められ、次の round は先頭からの全ログ再送（圧縮済みなら snapshot 送信）になる。follower の一時的な storage エラー 1 回で復旧コストが最大化する。R13 は境界 term 照合と commit 上限を扱い、この経路は対象外だった | P3 | ❌ UNFIXED | 対策候補: persist 失敗の応答に「進捗情報なし」を示す値（例: `ConflictIndex = args.PrevLogIndex + 1`、`ConflictTerm = -1`）を入れ、leader が `NextIndex` を後退させないようにする。R2 の規律（persist 前に ACK しない）は維持すること |
-| R27 | 当選時 no-op の保存に失敗すると `appendNoOpLocked`（`raft/noop.go`）はログに残して続行し、以後 no-op を再試行しない。その term のエントリが無いので、クライアントの書き込みが来るまで commit index が進まない。その間 ReadIndex と `ProposeConfigChange` は `ErrNoCurrentTermCommit` を返し続け、再起動した leader の state machine は空のまま。書き込みが 1 件入れば復旧する。安全性ではなく liveness の項目 | P3 | ❌ UNFIXED | `sim/` のランダム障害で発見（2026-12-24、seed 1162）。再現: `sim/crash_test.go` の `TestLeaderWithoutNoOpCommitsNothingUntilAWrite`（仮想時間で 1 分間何も確定しないことを固定。修正時に前半を書き換える）。対策候補: `sendHeartbeats` で現 term のエントリが無ければ no-op の追記を再試行する |
+| R27 | 当選時 no-op の保存に失敗すると `appendNoOpLocked`（`raft/noop.go`）はログに残して続行し、以後 no-op を再試行しなかった。その term のエントリが無いので、クライアントの書き込みが来るまで commit index が進まず、その間 ReadIndex と `ProposeConfigChange` は `ErrNoCurrentTermCommit` を返し続け、再起動した leader の state machine は空のままだった。安全性ではなく liveness の項目 | P3 | ✅ FIXED | `581fea2`。`retryNoOpLocked`（`raft/noop.go`）を `sendHeartbeats` の先頭で呼び、ログ末尾が現 term のエントリでなければ no-op の追記を tick ごとに再試行する。ログの term は減らないので、末尾だけ見れば現 term のエントリの有無が分かる。クライアントの書き込みが先に入っていれば追記しない。再試行の失敗はログに出さない（最初の失敗だけ残る）。`sim/` のランダム障害で発見（2026-12-24、seed 1162）。テスト: `sim/crash_test.go` の `TestLeaderRetriesItsNoOp`、および書き込みなしの収束を求めるようにした `chaos` |
 
 ## 注記（レビュー後に判明した事実）
 
@@ -252,7 +252,7 @@ A 群（A1–A8）も A7 の修正で解消した。2026-09-06 再監査（グ�
     `3438f81`）
 11. ✅ 完了 — R20（learner／non-voting member の追いつき段階、`37a60f5` / `40f92cf` /
     `534680b`）。これをもって監査 §6 のロードマップ（監査由来の R1–R20）は完了
-12. ❌ 未着手 — フォローアップ R21–R27（すべて P3）。R27（no-op の再試行）以外の推奨順は手数の少ない順:
+12. ❌ 未着手 — フォローアップ R21–R26（すべて P3。R27 は修正済み）。推奨順は手数の少ない順:
     R21（テストの停止順、2 行）→ R23（snapshot ACK 後の commit 再評価、1 行）→
     R26（persist 失敗応答の conflict 情報）→ R22（learner 昇格判定の改善）→
     R24（snapshot 転送中の heartbeat）→ R25（受信バッファの上限と idle timeout）
