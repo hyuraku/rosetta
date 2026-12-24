@@ -57,6 +57,7 @@ type Network struct {
 	isolated  map[string]bool
 	lastID    uint64
 	trace     []NetworkEvent
+	onEvent   func(NetworkEvent) // may be nil
 }
 
 // NewNetwork returns a Network with no nodes that delivers through scheduler.
@@ -144,5 +145,9 @@ func (n *Network) Trace() []NetworkEvent {
 }
 
 func (n *Network) record(kind EventKind, m Message) {
-	n.trace = append(n.trace, NetworkEvent{At: n.scheduler.Now(), Kind: kind, Message: m})
+	e := NetworkEvent{At: n.scheduler.Now(), Kind: kind, Message: m}
+	n.trace = append(n.trace, e)
+	if n.onEvent != nil {
+		n.onEvent(e)
+	}
 }

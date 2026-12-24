@@ -47,7 +47,12 @@ func (c *Cluster) startProcess(id string, run int, rng *rand.Rand, d *disk) *pro
 }
 
 // Crash stops a node between two events, losing all but its disk.
-func (c *Cluster) Crash(id string) { c.nodes[id].dead = true }
+func (c *Cluster) Crash(id string) { c.nodes[id].crash("") }
+
+func (p *process) crash(when string) {
+	p.dead = true
+	p.cluster.note(p.id + " crashed" + when)
+}
 
 // Restart starts a crashed node again from its disk.
 func (c *Cluster) Restart(id string) {
@@ -55,6 +60,7 @@ func (c *Cluster) Restart(id string) {
 	if !old.dead {
 		panic(fmt.Sprintf("sim: node %q is still running", id))
 	}
+	c.note(id + " restarted")
 	old.disk.fault = nil
 	c.crashed = append(c.crashed, old)
 	c.nodes[id] = c.startProcess(id, old.run+1, old.rng, old.disk)
@@ -123,13 +129,17 @@ func (p *process) SaveRaftState(state *raft.PersistentState) error {
 		p.disk.fault = nil
 		switch fault.outcome {
 		case FailSave:
+			p.cluster.note(p.id + " failed to save")
 			return errDiskFailed
 		case CrashBeforeSave:
-			p.dead = true
+			p.crash(" before a save")
 			return errCrashed
 		case CrashAfterSave:
-			p.dead = true
+			p.crash(" after a save")
 		}
+	}
+	if p.cluster.loseSaves {
+		return nil
 	}
 	data, err := json.Marshal(state)
 	if err != nil {

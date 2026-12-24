@@ -335,6 +335,28 @@ go test ./... -race
 go test ./raft -run TestRaftNode -v
 ```
 
+### Simulation failures
+
+`sim/` runs real Raft nodes in virtual time, where a seed decides everything
+that happens. A failure prints the command that reproduces it, and CI keeps a
+JSON report of it as the `sim-reports` artifact. Check out the `commit` the
+report names (for a pull request, that is GitHub's merge commit), then:
+
+```bash
+# Confirm that it fails here exactly as reported (use an absolute path)
+go test ./sim -run TestReplayReport -v -sim.replay=/path/to/chaos-1162.json
+
+# Run just that seed again, while fixing it
+go test ./sim -run '^TestExplore$/^chaos$' -sim.start=1162 -sim.seeds=1
+
+# Look for failures in other seeds
+go test ./sim -run '^TestExplore$' -sim.start=1000000 -sim.seeds=20000
+```
+
+After the fix, add the seed to `regressionSeeds` in `sim/scenario_test.go`. A
+seed means something else once a scenario changes, so also add a test that sets
+the failure up step by step, as those in `sim/crash_test.go` do.
+
 ## Pull Request Process
 
 ### 1. Create a Branch

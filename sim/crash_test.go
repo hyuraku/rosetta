@@ -1,8 +1,6 @@
 package sim
 
 import (
-	"fmt"
-	"math/rand/v2"
 	"reflect"
 	"slices"
 	"testing"
@@ -203,7 +201,7 @@ func TestOldTermEntryIsNotCommittedByCounting(t *testing.T) {
 			mustReach(t, c, what, 10*time.Second, done)
 		}
 
-		writeUntilCommitted(t, c, "base", c.nodeIDs)
+		must(t, writeUntilCommitted(c, "base", c.nodeIDs))
 		reach("agreement with a leader", func() bool {
 			return slices.ContainsFunc(c.nodeIDs, func(id string) bool { return c.nodes[id].IsLeader() }) &&
 				!slices.ContainsFunc(c.nodeIDs, func(id string) bool {
@@ -253,97 +251,6 @@ func TestOldTermEntryIsNotCommittedByCounting(t *testing.T) {
 		reach("return of the second leader", func() bool { return len(c.elections) > elected })
 		c.Restart(first)
 		c.Heal()
-		converge(t, c, index+1)
-	}
-}
-
-// converge waits until all nodes run and have applied the same entries, at least
-// up to index.
-func converge(t *testing.T, c *Cluster, index int) {
-	t.Helper()
-	mustReach(t, c, "convergence", 5*time.Second, func() bool {
-		want := commandsAppliedBy(c, c.nodeIDs[0])
-		return len(want) >= index && !slices.ContainsFunc(c.nodeIDs, func(id string) bool {
-			return !slices.Equal(commandsAppliedBy(c, id), want)
-		})
-	})
-}
-
-// chaos throws random crashes, partitions and writes at a cluster, then stops
-// and expects it to recover with every applied entry in place.
-func chaos(t *testing.T, seed uint64) (applied []Applied, crashes int) {
-	t.Helper()
-	c := NewCluster(seed, threeNodes)
-	defer c.Close()
-	//nolint:gosec // G404: a repeatable RNG is the point
-	rng := rand.New(rand.NewPCG(seed, 1<<32)) // a stream no node uses
-
-	for step := range 60 {
-		id := c.nodeIDs[rng.IntN(len(c.nodeIDs))]
-		switch action := rng.IntN(8); {
-		case c.nodes[id].dead:
-			c.Restart(id)
-			crashes++
-		case action == 0:
-			c.Crash(id)
-		case action == 1:
-			c.FaultNextSave(id, CrashBeforeSave, nil)
-		case action == 2:
-			c.FaultNextSave(id, CrashAfterSave, nil)
-		case action == 3:
-			c.FaultNextSave(id, FailSave, nil)
-		case action == 4:
-			c.Isolate(id)
-		case action == 5:
-			c.Heal()
-			c.network.cfg.DropRate = threeNodes.Network.DropRate
-		default:
-			for _, node := range c.nodeIDs {
-				c.Propose(node, fmt.Sprintf("write-%d", step))
-			}
-		}
-		pause := time.Duration(rng.Int64N(int64(300 * time.Millisecond)))
-		if _, err := c.RunUntil(pause, func() bool { return false }); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	c.Heal()
-	last := 0
-	for _, id := range c.nodeIDs {
-		c.nodes[id].disk.fault = nil
-		if c.nodes[id].dead {
-			c.Restart(id)
-			crashes++
-		}
-	}
-	for _, a := range c.applied {
-		last = max(last, a.Index)
-	}
-	// Without a write the cluster might stay as it is: KNOWN_ISSUES.md R27.
-	writeUntilCommitted(t, c, "final", c.nodeIDs)
-	converge(t, c, last)
-	return c.Applied(), crashes
-}
-
-func TestChaosKeepsSafetyAndRecovers(t *testing.T) {
-	t.Parallel()
-	crashes, applied := 0, 0
-	for seed := range uint64(200) {
-		a, n := chaos(t, seed)
-		crashes += n
-		applied += len(a)
-	}
-	t.Logf("%d crashes, %d entries applied", crashes, applied)
-}
-
-func TestChaosReplaysFromItsSeed(t *testing.T) {
-	t.Parallel()
-	for seed := range uint64(10) {
-		first, _ := chaos(t, seed)
-		second, _ := chaos(t, seed)
-		if !slices.Equal(first, second) {
-			t.Fatalf("seed %d applied two different histories", seed)
-		}
+		must(t, converge(c, index+1))
 	}
 }

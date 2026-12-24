@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,7 +24,17 @@ type ClusterConfig struct {
 	Joining []string
 	Network NetworkConfig
 	Timing  raft.Timing // zero fields take raft.DefaultTiming
+	// MaxEvents fails a run that has not finished by then. Zero means
+	// defaultMaxEvents.
+	MaxEvents int
+	// LoseSaves breaks every disk on purpose: saves report success but keep
+	// nothing. It exists to prove that violations are caught and reported.
+	LoseSaves bool
 }
+
+// defaultMaxEvents is far above what any scenario needs (a few thousand), so
+// only a run that makes no progress in virtual time gets there.
+const defaultMaxEvents = 1_000_000
 
 // Election records that a node was seen as leader of a term for the first time.
 type Election struct {
@@ -42,6 +53,10 @@ type Applied struct {
 	Index   int
 	Term    int
 	Command string
+}
+
+func (a Applied) String() string {
+	return fmt.Sprintf("%s applied index %d: %q (term %d)", a.Node, a.Index, a.Command, a.Term)
 }
 
 // Cluster runs real raft.RaftNodes in virtual time. The seed decides the
@@ -66,7 +81,10 @@ type Cluster struct {
 	calls    map[uint64]*call
 	closing  bool
 
+	maxEvents int
+	loseSaves bool
 	events    int
+	recent    []note
 	elections []Election
 	applied   []Applied
 
@@ -84,11 +102,14 @@ func NewCluster(seed uint64, cfg *ClusterConfig) *Cluster {
 		scheduler: s,
 		network:   NewNetwork(s, seed, cfg.Network),
 		timing:    cfg.Timing,
+		maxEvents: cmp.Or(cfg.MaxEvents, defaultMaxEvents),
+		loseSaves: cfg.LoseSaves,
 		voters:    cfg.NodeIDs,
 		nodeIDs:   slices.Sorted(slices.Values(slices.Concat(cfg.NodeIDs, cfg.Joining))),
 		nodes:     make(map[string]*process),
 		calls:     make(map[uint64]*call),
 	}
+	c.network.onEvent = func(e NetworkEvent) { c.note(e) }
 	for i, id := range c.nodeIDs {
 		c.network.Register(id, func(m Message) { c.receive(id, m) })
 		// Stream 0 of the seed is the network's; each node has its own, so one
@@ -104,13 +125,22 @@ func NewCluster(seed uint64, cfg *ClusterConfig) *Cluster {
 func (c *Cluster) Now() time.Duration { return c.scheduler.Now() }
 
 // Isolate cuts a node off from the others, without stopping it.
-func (c *Cluster) Isolate(id string) { c.network.Isolate(id) }
+func (c *Cluster) Isolate(id string) {
+	c.note(id + " isolated")
+	c.network.Isolate(id)
+}
 
 // Reconnect undoes Isolate.
-func (c *Cluster) Reconnect(id string) { c.network.Reconnect(id) }
+func (c *Cluster) Reconnect(id string) {
+	c.note(id + " reconnected")
+	c.network.Reconnect(id)
+}
 
 // Heal reconnects every node and stops dropping messages.
-func (c *Cluster) Heal() { c.network.Heal() }
+func (c *Cluster) Heal() {
+	c.note("network healed")
+	c.network.Heal()
+}
 
 // Propose asks a node to append a command, and returns the index and term it
 // was given. It reports false if the node does not believe it is the leader. An
@@ -142,17 +172,22 @@ func (c *Cluster) NetworkTrace() []string {
 
 // RunUntil runs events until done reports true, or for at most limit of virtual
 // time, and returns whether done was reached. It checks the election and apply
-// histories after every event and stops at the first violation.
+// histories after every event and stops at the first violation, or at the event
+// limit. Those errors are of type *Failure.
 func (c *Cluster) RunUntil(limit time.Duration, done func() bool) (bool, error) {
 	deadline := c.Now() + limit
 	for !done() {
+		if c.events >= c.maxEvents {
+			return false, c.fail("the limit of %d events was reached", c.maxEvents)
+		}
+		c.events++ // before the event, so that its notes carry its number
 		if !c.scheduler.StepUntil(deadline) {
+			c.events--
 			return false, nil
 		}
-		c.events++
 		c.observe()
 		if err := errors.Join(CheckElectionSafety(c.elections), CheckStateMachineSafety(c.applied)); err != nil {
-			return false, fmt.Errorf("seed %d, event %d, at %v: %w", c.seed, c.events, c.Now(), err)
+			return false, c.fail("%w", err)
 		}
 	}
 	return true, nil
@@ -183,13 +218,16 @@ func (c *Cluster) observe() {
 			return e.Term == term && e.Node == id
 		}) {
 			c.elections = append(c.elections, Election{At: c.Now(), Term: term, Node: id})
+			c.note(fmt.Sprintf("%s became leader of term %d", id, term))
 		}
 		for len(p.applyCh) > 0 {
 			msg := <-p.applyCh
-			c.applied = append(c.applied, Applied{
+			a := Applied{
 				At: c.Now(), Node: id, Run: p.run,
 				Index: msg.CommandIndex, Term: msg.CommandTerm, Command: fmt.Sprint(msg.Command),
-			})
+			}
+			c.applied = append(c.applied, a)
+			c.note(a)
 		}
 	}
 }

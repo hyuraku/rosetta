@@ -1,8 +1,8 @@
 # 決定論的シミュレーションテスト（DST）の実装計画
 
-> Last verified: 2026-12-24 against commit `168500d`（Step 5 はこのコミットの上の変更）
+> Last verified: 2026-12-24 against commit `42e6d9a`（Step 6 はこのコミットの上の変更）
 >
-> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4 は [`sim/replication_test.go`](../sim/replication_test.go) のシナリオと、`sim/invariants.go` の適用履歴の判定として実装済み。Step 5 は [`sim/process.go`](../sim/process.go) と [`sim/crash_test.go`](../sim/crash_test.go) に実装済み。Step 6 は未実装。
+> 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4 は [`sim/scenario_test.go`](../sim/scenario_test.go) のシナリオと、`sim/invariants.go` の適用履歴の判定として実装済み。Step 5 は [`sim/process.go`](../sim/process.go) と [`sim/crash_test.go`](../sim/crash_test.go) に実装済み。Step 6 は [`sim/explore_test.go`](../sim/explore_test.go) と [`simulation.yml`](../.github/workflows/simulation.yml) に実装済みだが、GitHub Actions 上ではまだ一度も実行していない。
 
 Rosetta の Raft 実装で、通信の遅延やノードの停止が特定の順序で重なったときの挙動を検証する。同じコード、初期状態、設定、乱数の seed で実行すると、同じ順序でイベントが起き、同じステップで失敗を再現できることを目指す。
 
@@ -54,7 +54,7 @@ A から B と C に Ping を送り、受信側が Pong を返す。各メッセ
 加えて次の2つを検査する。
 
 - **Figure 8**（`TestOldTermEntryIsNotCommittedByCounting`）　no-op の保存だけを失敗させ、前の term のエントリが過半数に複製されても確定しないことを確かめる。
-- **ランダムな障害**（`TestChaosKeepsSafetyAndRecovers`）　停止、再起動、保存の失敗、隔離、書き込みを seed で混ぜ、最後に障害を止めて、適用済みのエントリを失わずに全ノードが一致することを確かめる。この検査で [KNOWN_ISSUES.md の R27](../KNOWN_ISSUES.md) が見つかった。未修正なので、収束を待つ前に書き込みを1件入れて避けている。
+- **ランダムな障害**（`sim/scenario_test.go` の `chaos`）　停止、再起動、保存の失敗、隔離、書き込みを seed で混ぜ、最後に障害を止めて、適用済みのエントリを失わずに全ノードが一致することを確かめる。この検査で [KNOWN_ISSUES.md の R27](../KNOWN_ISSUES.md) が見つかった。未修正なので、収束を待つ前に書き込みを1件入れて避けている。
 
 仮想ディスクが扱うのは Raft の状態（`SaveRaftState`）だけである。スナップショットの保存、ログ圧縮、KV 層、実際の `FileStorage` は検証の対象外である。
 
@@ -63,3 +63,7 @@ A から B と C に Ping を送り、受信側が Pong を返す。各メッセ
 PR の CI では既知の失敗を再現する固定シナリオと少数の seed を実行する。定期実行では seed の範囲を広げる。各実行にはイベント数の上限を設け、上限到達時に未達の完了条件があれば報告する。
 
 **完了条件**　テスト用に失敗を起こし、CI が残したコミット、シナリオ、設定、seed から手元で同じ失敗を再現できる。最初に違反した条件、イベント番号、直前のイベント列を CI の記録と照合する。修正後もそのケースを回帰テストに残す。
+
+`TestExplore` が全シナリオを seed の範囲で実行する。PR の CI は各 200 seed と `regressionSeeds`、定期実行は各 100,000 seed で、範囲は実行番号ごとにずらす。失敗すると、コミット、シナリオ、設定、seed、最初の違反、イベント番号、直前の 40 件の出来事を JSON に書き、CI が artifact として残す。`TestReplayReport` はそのファイルだけを使って再実行し、違反とイベント列が一致することを確かめる。手順は [CONTRIBUTING.md](../CONTRIBUTING.md) にある。
+
+検出側の検査として、保存したと報告しながら何も残さないディスク（`ClusterConfig.LoseSaves`）を用意した。`TestLostSavesAreCaughtAndReproducedFromTheReport` が、二重リーダーの検出から報告書による再現までを毎回確かめる。
