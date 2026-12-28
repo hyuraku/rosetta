@@ -576,8 +576,9 @@ the R21–R26 rows there; recommended order is smallest change first):
       index 1" (or send a snapshot) — `4554f72`
 - [x] R22 — learner promotion could starve under sustained writes (see item 3)
       — `91421f7`
-- [ ] R24 — an `InstallSnapshot` transfer holds the peer's replication slot, so
-      that peer gets no AppendEntries/heartbeat until the transfer ends.
+- [x] R24 — an `InstallSnapshot` transfer holds the peer's replication slot, so
+      that peer got no AppendEntries/heartbeat until the transfer ended; it now
+      gets empty ones alongside — `545e193`
 - [ ] R25 — the receiver's `pendingChunks` has no size cap and no idle timeout;
       a stalled transfer from the same leader and term is kept indefinitely.
 
@@ -633,7 +634,7 @@ Code-quality items without an ID (no behavior defect):
 - [x] Basic Raft implementation
 - [x] Key-value operations
 - [x] Persistence
-- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). Of the follow-ups filed on 2026-09-07, R24 and R25 are open, but they are P3 liveness/resource items, not safety violations (item 12.5). That is not a claim that unaudited paths are clean
+- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). Of the follow-ups filed on 2026-09-07, R25 is open, but it is a P3 resource item, not a safety violation (item 12.5). That is not a claim that unaudited paths are clean
 - [x] Log compaction reworked and wired
 - [ ] Monitoring
 - [x] Documentation verified against code (2026-07 overhaul)
