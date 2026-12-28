@@ -576,9 +576,9 @@ the R21–R26 rows there; recommended order is smallest change first):
 - [x] R23 — `sendSnapshotToPeer` advanced `MatchIndex` without calling
       `updateCommitIndex`, unlike the AppendEntries reply path — `03b5ab3`. A
       running leader never had a commit waiting on this; see the R23 row.
-- [ ] R26 — `AppendEntries` answers a failed term persist with zero
-      `ConflictIndex`/`ConflictTerm`, which the leader reads as "resend from
-      index 1" (or send a snapshot).
+- [x] R26 — `AppendEntries` answered a failed term persist with zero
+      `ConflictIndex`/`ConflictTerm`, which the leader read as "resend from
+      index 1" (or send a snapshot) — `4554f72`
 - [ ] R22 — learner promotion can starve under sustained writes (see item 3).
 - [ ] R24 — an `InstallSnapshot` transfer holds the peer's replication slot, so
       that peer gets no AppendEntries/heartbeat until the transfer ends.
@@ -637,7 +637,7 @@ Code-quality items without an ID (no behavior defect):
 - [x] Basic Raft implementation
 - [x] Key-value operations
 - [x] Persistence
-- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). Of the follow-ups filed on 2026-09-07, R22 and R24-R26 are open, but they are P3 liveness/resource items, not safety violations (item 12.5). That is not a claim that unaudited paths are clean
+- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). Of the follow-ups filed on 2026-09-07, R22, R24 and R25 are open, but they are P3 liveness/resource items, not safety violations (item 12.5). That is not a claim that unaudited paths are clean
 - [x] Log compaction reworked and wired
 - [ ] Monitoring
 - [x] Documentation verified against code (2026-07 overhaul)
