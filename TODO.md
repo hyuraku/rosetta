@@ -561,10 +561,11 @@ Create official client libraries for easy integration.
 
 ### 12.5. Follow-ups filed after the 2026-09 re-audit work
 **Priority:** 🟢 Low (all P3)
-**Status:** In progress — filed 2026-09-07 during the R20 work (PR #33)
+**Status:** Defects done; the code-quality items are open — filed 2026-09-07
+during the R20 work (PR #33)
 
-Defects with a KNOWN_ISSUES.md ID (details, evidence and a suggested fix are in
-the R21–R26 rows there; recommended order is smallest change first):
+Defects with a KNOWN_ISSUES.md ID (details and evidence are in the R21–R26 rows
+there):
 - [x] R21 — `main_test.go`'s `newTestHTTPServer` cleanup ran `kvs.Close()`
       before `node.Kill()`, the reverse of the R19 shutdown order; the source of
       the rare `-race` failure of `TestHandleKVBatchPathReturns501` — `0c467a1`
@@ -579,8 +580,10 @@ the R21–R26 rows there; recommended order is smallest change first):
 - [x] R24 — an `InstallSnapshot` transfer holds the peer's replication slot, so
       that peer got no AppendEntries/heartbeat until the transfer ended; it now
       gets empty ones alongside — `545e193`
-- [ ] R25 — the receiver's `pendingChunks` has no size cap and no idle timeout;
-      a stalled transfer from the same leader and term is kept indefinitely.
+- [x] R25 — a stalled snapshot transfer from the same leader and term was kept
+      in the receiver's `pendingChunks` indefinitely; it is dropped after 10
+      seconds without a chunk — `8b3152c`. There is no size cap, on purpose; see
+      the R25 row.
 
 Code-quality items without an ID (no behavior defect):
 - [ ] `TakeSnapshot` and `InstallSnapshotFromData` in `raft/snapshot.go` are a
@@ -634,7 +637,7 @@ Code-quality items without an ID (no behavior defect):
 - [x] Basic Raft implementation
 - [x] Key-value operations
 - [x] Persistence
-- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). Of the follow-ups filed on 2026-09-07, R25 is open, but it is a P3 resource item, not a safety violation (item 12.5). That is not a claim that unaudited paths are clean
+- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). The follow-ups R21-R26 filed on 2026-09-07 are done too (item 12.5). That is not a claim that unaudited paths are clean
 - [x] Log compaction reworked and wired
 - [ ] Monitoring
 - [x] Documentation verified against code (2026-07 overhaul)

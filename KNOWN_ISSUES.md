@@ -23,9 +23,9 @@
 
 | 状態 | 件数 |
 |---|---|
-| ✅ FIXED | 46（A1–A8, B1, B2, B3, C1, C2, C3, C4, D1, D2, D3, D4, D5, E1, E2, R1, R2, R3, R4, R5, R6, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R26, R27） |
+| ✅ FIXED | 47（A1–A8, B1, B2, B3, C1, C2, C3, C4, D1, D2, D3, D4, D5, E1, E2, R1, R2, R3, R4, R5, R6, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27） |
 | 🟠 PARTIAL | 0 |
-| ❌ UNFIXED | 1（グループ R フォローアップ: R25。P3、安全性性質の違反ではなく資源の項目） |
+| ❌ UNFIXED | 0 |
 
 **実用上の含意**: ログ圧縮（グループ A）の受信側 §7 保持ルール（A7）は解消済みで、圧縮を
 有効にしても分岐 suffix を無条件保持することはない。2026-09-06 の再監査で見つかった snapshot
@@ -62,7 +62,7 @@ non-voting member の追いつき段階、`37a60f5` / `40f92cf`）も解消し�
 テストヘルパーの停止順（R21）、learner 昇格の書き込み負荷下での飢え（R22）、snapshot 経路の
 commit 遅延（R23）・heartbeat 停止（R24）・受信バッファ無制限（R25）、persist 失敗応答による
 全ログ再送（R26）。いずれも P3 で、安全性性質の違反ではなく liveness／資源／テストの項目である。
-R21–R24・R26 は修正済みで、R25 は**未対応**である。監査由来 ID が閉じたことは「監査されていない経路が無い」ことの証明ではない。
+R21–R26 はすべて修正済みである。ID がすべて閉じたことは「監査されていない経路が無い」ことの証明ではない。
 本プロジェクトは学習用であり、本番運用可ではない。
 
 降格処理は `becomeFollowerLocked` に一本化され（R6・`ac93fcb`）、高 term を見て降格した元 leader も
@@ -142,7 +142,7 @@ R1–R18 はいずれも `go test ./...`／`go test -race ./...` が green の�
 発火が停止時のタイミング依存だったため CI では不安定失敗としてしか現れていなかった。
 R7・R8 は監査に存在しない（欠番ではなく、そもそも採番されていない）。
 R21–R26 は 2026-09-07 の R20 実装・審査（PR #33）で見つかったフォローアップで、いずれも P3。
-R21–R24・R26 は修正済み、R25 は未対応で、`go test`／`-race` では検出されない。
+すべて修正済み。R21 の不安定失敗を除き、既存の `go test`／`-race` では検出されていなかった。
 R27 は 2026-12-24 に決定論的シミュレーション（`sim/`）で見つかった項目（P3）で、修正済み。
 
 | ID | 概要 | 優先度 | 状態 | 根拠（現コード）/ 監査参照 |
@@ -169,7 +169,7 @@ R27 は 2026-12-24 に決定論的シミュレーション（`sim/`）で見つ�
 | R22 | learner の昇格判定（`promoteCaughtUpLearnerLocked`、R20）は応答処理時の `MatchIndex[learner] >= lastAbsLogIndex()` の 1 回観測だった。`lastAbsLogIndex()` を要求送信時ではなく応答処理時に読むため、往復の間にクライアント書き込みが入ると末尾が動き、書き込みが継続するクラスタでは健全な learner が往復 1 回分遅れ続けて書き込みの切れ目まで昇格しない。その間クラスタ自体は影響を受けない（learner は quorum に入らない）が、構成変更が完了せず次の変更も受け付けない。R20 で「簡略化」として意図的に採った基準で、安全性ではなく liveness の項目 | P3 | ✅ FIXED | `91421f7`。博士論文 §4.2.1 の round 方式にした: 要求送信時のログ末尾（目標）まで届き、所要時間が `ElectionTimeoutBase` 未満なら昇格する。AppendEntries は毎回ログの末尾まで送るので 1 要求がそのまま 1 round になり、目標と開始時刻は `replicateToPeer` のローカル変数で足りる（`LeaderState` には持たない）。learner を導入した構成エントリより前に始まった round は数えない（同じサーバーを外して足し直したときの古い応答を除くため）。snapshot ACK からは昇格させない — 境界までしか届かず round にならないので、次の tick の AppendEntries が判定する。もう 1 つの候補だった「目標を `CommitIndex` にする」は採らなかった: voter が 1 台のクラスタでは leader が自分の書き込みを即座に commit するため末尾と同じになり、シミュレーションで 1→2 台の拡張が 20 seed すべてで飢えたままだった（round 方式は voter 1 台・3 台とも全 seed で約 110ms 以内に昇格）。テスト: `sim/replication_test.go` の `TestLearnerIsPromotedUnderWrites`、`raft/learner_internal_test.go` の `TestLearnerIsNotPromotedByAWeakRound` |
 | R23 | `sendSnapshotToPeer`（`raft/rpc.go`）は全 chunk の ACK 後に `MatchIndex`/`NextIndex` を進めるが `updateCommitIndex()` を呼ばなかった（AppendEntries 応答経路の `replicateToPeer` は呼ぶ）。snapshot ACK だけで quorum が満たされるケース（過半数を構成する 1 台が snapshot 経由で追いついた等）では commit の前進が次の heartbeat tick（R20 以降は `sendHeartbeats` が毎 tick 再評価する）まで遅れる。R20 以前からの非対称で、安全性ではなく latency の項目 | P3 | ✅ FIXED | `03b5ab3`。`MatchIndex` 前進の直後に `rs.updateCommitIndex()` を呼ぶ。commit → `advanceConfigChangeLocked` → 降格で `rs.leader` が消えうるので、呼び出し後に leader 状態を前提にしないこと（いまは後続の処理が無い）。**修正時に分かったこと**: 左の「snapshot ACK だけで quorum が満たされるケース」は、稼働中の leader では起きない。leader の snapshot は自分が commit 済みの範囲しか含まず、それより新しい snapshot がディスクに残っていても（R3 の crash 後など）境界以下は前の term のエントリなので、§5.4.2 により数えられない。したがって実際の遅延は無かったことになり、この修正の意味は 2 つの応答経路の規則をそろえることにある。テスト（状態は手で組み立てる）: `raft/sendsnapshot_internal_test.go` の `TestSnapshotAckReevaluatesCommitIndex`、`TestSnapshotAckMayDemoteTheLeader` |
 | R24 | InstallSnapshot の送信は `replicateToPeer` → `sendSnapshotToPeer` の中で行われ、その peer の replication slot（`LeaderState.inFlight`、`499c4b8`）を転送完了まで占有する。転送中その peer には AppendEntries（heartbeat と commit index の更新）が一切届かなかった。受信側は chunk ごとに `becomeFollowerLocked` で選挙タイマーを再始動するので転送が進んでいる限り選挙は起きないが、chunk の間隔が election timeout を超えると heartbeat の代わりが無く立候補しうる。ReadIndex の確認 heartbeat（`confirmLeadership`）は slot の外なので読み取りには影響しない | P3 | ✅ FIXED | `545e193`。転送中の peer には、tick ごとに転送と並行して空の AppendEntries（`sendBareHeartbeat`）を送る。slot（`peerSlot`、`raft/state.go`）は round・snapshot・heartbeat の 3 つの印を持ち、peer の進捗を動かす RPC（通常の AppendEntries か snapshot 転送）は従来どおり常に 1 本、heartbeat も 1 本まで。heartbeat は `PrevLogIndex=0`・エントリ無し・`LeaderCommit=0` で、応答は term だけを見るので、`MatchIndex`/`NextIndex` の単調性は変わらない。もう 1 つの候補「chunk 間に heartbeat を挟む」は採らなかった: 受信側は chunk を受け取るだけで選挙タイマーを再始動するので、問題になるのは 1 つの chunk が届くまでに election timeout を超える場合で、挟む隙が無い。**修正前の実害**: シミュレーションで chunk に 1 秒かけると、遅れた follower が立候補を繰り返して健全な leader を降ろし続け（4 秒で交代 4 回）、転送は終わらなかった。あわせて、slot を取得時のポインターで解放するようにした（以前は、前の任期から残った round が終わるときに現在の任期の slot を解放し、同じ peer へ 2 本目が始まりえた）。テスト: `sim/snapshot_test.go` の `TestFollowerDoesNotCampaignDuringASlowSnapshot`、`raft/peerserialization_internal_test.go` の `TestStaleRoundDoesNotReleaseTheNextSlot` |
-| R25 | InstallSnapshot 受信側の `pendingChunks`（`raft/state.go:182`、`snapshotAssembly`）は payload 全体をメモリに蓄積し、サイズ上限も idle timeout も無い。破棄されるのは term／leader の変化、leader による offset 0 からの再開、snapshot が適用済み以下になった場合、停止時の 4 つだけ（`discardSnapshotAssemblyLocked` の呼び出し元）。同じ leader・同じ term のまま転送が途中で止まると部分 payload を保持し続ける。同一クラスタ内で leader を偽装できない前提では資源の項目であり安全性の項目ではない。送信側のピークメモリも payload 1 本分（R15 の既知の制限） | P3 | ❌ UNFIXED | 対策候補: 最後の chunk を受けた時刻を `snapshotAssembly` に持ち、election timeout の数倍を超えたら破棄。上限は `MaxRaftState` 由来の期待 snapshot サイズを目安にする。`docs/log-compaction.md` の Streaming 節（TODO.md 項目 1 の Follow-up）と同じ問題群 |
+| R25 | InstallSnapshot 受信側の `pendingChunks`（`raft/state.go`、`snapshotAssembly`）は payload 全体をメモリに蓄積し、サイズ上限も idle timeout も無かった。破棄されるのは term／leader の変化、leader による offset 0 からの再開、snapshot が適用済み以下になった場合、停止時の 4 つだけだった（`discardSnapshotAssemblyLocked` の呼び出し元）。同じ leader・同じ term のまま転送が途中で止まると部分 payload を保持し続けた。同一クラスタ内で leader を偽装できない前提では資源の項目であり安全性の項目ではない。送信側のピークメモリも payload 1 本分（R15 の既知の制限） | P3 | ✅ FIXED | `8b3152c`。最後に chunk を受け入れた時刻を `snapshotAssembly.lastChunkAt` に持ち、`handleTick` から呼ぶ `dropStalledSnapshot` が、`snapshotIdleTimeout`（10 秒 = `installSnapshotTimeout` の 2 倍）のあいだ次の chunk が来なければ破棄する。あとから続きが届いても offset 0 からのやり直しを求めるだけなので安全。起票時の案「election timeout の数倍」は採らなかった: 送信側は 1 chunk の応答を最長 5 秒待つので、それより短いと遅いだけの正常な転送を捨てる（750ms にすると、chunk に 1 秒かかる転送がシミュレーションで終わらなくなった）。**サイズの上限は設けない**（2026-12-28 に決定）: `MaxRaftState` はバイト数ではなくコマンドの件数で、期待 snapshot サイズは導けない。KV ストアはデータ全体をメモリに持つので、上限を付けても必要なメモリは減らず、超えた follower が追いつけなくなるだけである。受信中に payload 1 本分のメモリを使う点は変わらない（`docs/log-compaction.md` の Streaming 節）。テスト: `raft/snapshotchunks_internal_test.go` の `TestStalledSnapshotIsDropped`、`sim/snapshot_test.go` の `TestFollowerDoesNotCampaignDuringASlowSnapshot`（1 chunk 4.9 秒の転送が捨てられないこと） |
 | R26 | `AppendEntries`（`raft/rpc.go`）は冒頭の `becomeFollowerLocked` で term 変更の persist に失敗すると `Success=false` を返すが、`ConflictIndex`/`ConflictTerm` を設定しなかった（ゼロ値のまま）。leader 側の `handleReplicationConflict` は `ConflictTerm == -1` 以外を「衝突 term」として扱い、term 0 のエントリは存在しないので `NextIndex = ConflictIndex = 0` → 下限 1 に丸められ、次の round は先頭からの全ログ再送（圧縮済みなら snapshot 送信）になる。follower の一時的な storage エラー 1 回で復旧コストが最大化する。R13 は境界 term 照合と commit 上限を扱い、この経路は対象外だった | P3 | ✅ FIXED | `4554f72`。応答に `ConflictTerm = -1`、`ConflictIndex = args.PrevLogIndex + 1` を入れ、leader が `NextIndex` を動かさず同じ位置から再試行するようにした。R13-4 で直した append 失敗の応答と同じ値なので、`AppendEntriesReply.retryFromSamePosition` にまとめた。`Success=false` のままなので R2 の規律（persist 前に ACK しない）は変わらない。テスト: `sim/replication_test.go` の `TestFailedTermSaveDoesNotResendTheLog`（修正前は、1 件しか欠けていない follower に全ログ 22 件を送っていた） |
 | R27 | 当選時 no-op の保存に失敗すると `appendNoOpLocked`（`raft/noop.go`）はログに残して続行し、以後 no-op を再試行しなかった。その term のエントリが無いので、クライアントの書き込みが来るまで commit index が進まず、その間 ReadIndex と `ProposeConfigChange` は `ErrNoCurrentTermCommit` を返し続け、再起動した leader の state machine は空のままだった。安全性ではなく liveness の項目 | P3 | ✅ FIXED | `581fea2`。`retryNoOpLocked`（`raft/noop.go`）を `sendHeartbeats` の先頭で呼び、ログ末尾が現 term のエントリでなければ no-op の追記を tick ごとに再試行する。ログの term は減らないので、末尾だけ見れば現 term のエントリの有無が分かる。クライアントの書き込みが先に入っていれば追記しない。再試行の失敗はログに出さない（最初の失敗だけ残る）。`sim/` のランダム障害で発見（2026-12-24、seed 1162）。テスト: `sim/crash_test.go` の `TestLeaderRetriesItsNoOp`、および書き込みなしの収束を求めるようにした `chaos` |
 
@@ -252,5 +252,4 @@ A 群（A1–A8）も A7 の修正で解消した。2026-09-06 再監査（グ�
     `3438f81`）
 11. ✅ 完了 — R20（learner／non-voting member の追いつき段階、`37a60f5` / `40f92cf` /
     `534680b`）。これをもって監査 §6 のロードマップ（監査由来の R1–R20）は完了
-12. 🔶 進行中 — フォローアップ R21–R26（すべて P3。R21–R24・R26・R27 は修正済み）。残りは
-    R25（受信バッファの上限と idle timeout）
+12. ✅ 完了 — フォローアップ R21–R27（すべて P3）
