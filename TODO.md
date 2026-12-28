@@ -216,11 +216,6 @@ through joint consensus (Raft paper §6).
 **Remaining (tracked separately):**
 - Permanent learners / read replicas are out of scope: a learner here is only a
   transient catch-up state, and its only exits are promotion and removal.
-- R22 in [KNOWN_ISSUES.md](KNOWN_ISSUES.md): "caught up" is one observation of
-  the learner matching the leader's last index at reply time, so under
-  sustained writes a healthy learner can stay a learner until the write load
-  pauses. A round-based or commit-index-based criterion would fix this; see
-  item 12.5 below.
 - `configAtIndexLocked` (`raft/membership.go`) walks the log backwards on every
   recompute (O(n) per truncation/append of a configuration entry). Fine at this
   project's log sizes; a cached "index of the latest configuration entry" would
@@ -579,7 +574,8 @@ the R21–R26 rows there; recommended order is smallest change first):
 - [x] R26 — `AppendEntries` answered a failed term persist with zero
       `ConflictIndex`/`ConflictTerm`, which the leader read as "resend from
       index 1" (or send a snapshot) — `4554f72`
-- [ ] R22 — learner promotion can starve under sustained writes (see item 3).
+- [x] R22 — learner promotion could starve under sustained writes (see item 3)
+      — `91421f7`
 - [ ] R24 — an `InstallSnapshot` transfer holds the peer's replication slot, so
       that peer gets no AppendEntries/heartbeat until the transfer ends.
 - [ ] R25 — the receiver's `pendingChunks` has no size cap and no idle timeout;
@@ -637,7 +633,7 @@ Code-quality items without an ID (no behavior defect):
 - [x] Basic Raft implementation
 - [x] Key-value operations
 - [x] Persistence
-- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). Of the follow-ups filed on 2026-09-07, R22, R24 and R25 are open, but they are P3 liveness/resource items, not safety violations (item 12.5). That is not a claim that unaudited paths are clean
+- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). Of the follow-ups filed on 2026-09-07, R24 and R25 are open, but they are P3 liveness/resource items, not safety violations (item 12.5). That is not a claim that unaudited paths are clean
 - [x] Log compaction reworked and wired
 - [ ] Monitoring
 - [x] Documentation verified against code (2026-07 overhaul)

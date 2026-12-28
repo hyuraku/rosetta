@@ -1,6 +1,6 @@
 # 決定論的シミュレーションテスト（DST）の実装計画
 
-> Last verified: 2026-12-24 against commit `42e6d9a`（Step 6 はこのコミットの上の変更。R27 に関する記述は `50fc1fa` の上の変更）
+> Last verified: 2026-12-24 against commit `42e6d9a`（Step 6 はこのコミットの上の変更。R27 に関する記述は `50fc1fa` の上の変更、R22 に関する記述は 2026-12-28、`91421f7`）
 >
 > 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4 は [`sim/scenario_test.go`](../sim/scenario_test.go) のシナリオと、`sim/invariants.go` の適用履歴の判定として実装済み。Step 5 は [`sim/process.go`](../sim/process.go) と [`sim/crash_test.go`](../sim/crash_test.go) に実装済み。Step 6 は [`sim/explore_test.go`](../sim/explore_test.go) と [`simulation.yml`](../.github/workflows/simulation.yml) に実装済みだが、GitHub Actions 上ではまだ一度も実行していない。
 
@@ -43,7 +43,7 @@ A から B と C に Ping を送り、受信側が Pong を返す。各メッセ
 
 **検出できないこと**　前の term のエントリを複製数だけで確定してしまう誤り（論文 §5.4.2、Figure 8）は、`raft/rpc.go` の `updateCommitIndex` にわざと入れてもこのシナリオでは見つからない。新リーダーは当選時に no-op を追記し、複製は常にログの末尾まで送るため、古いエントリが過半数に届くときは現 term の no-op も必ず届いている。この防御が効くのは no-op の保存に失敗したときで、Step 5 で扱う。
 
-追加課題として [KNOWN_ISSUES.md の R22](../KNOWN_ISSUES.md) を扱う。新規参加ノード（learner）が複製に応答するたびに、その応答が届く直前に次の書き込みを入れる。書き込みが続く間は昇格が遅れ、止めると昇格する経過を記録する。`TestLearnerPromotionStarvesUnderWrites` が現状の挙動として固定しており、R22 を直したらこのテストの前半を書き換える。
+追加課題として [KNOWN_ISSUES.md の R22](../KNOWN_ISSUES.md) を扱う。新規参加ノード（learner）が複製に応答するたびに、その応答が届く直前に次の書き込みを入れる。以前はこの間ずっと昇格が遅れていた。修正後は `TestLearnerIsPromotedUnderWrites` が、voter が1台と3台のどちらでも、書き込みが続いたまま昇格することを確かめる。
 
 ## Step 5　仮想ディスクとクラッシュ復旧
 

@@ -1,6 +1,7 @@
 # API Documentation
 
-> Last verified: 2026-09-07 against commit `61daab8`.
+> Last verified: 2026-09-07 against commit `61daab8` (when a learner is promoted:
+> 2026-12-28 against `91421f7`).
 
 This document provides detailed information about the Rosetta HTTP API.
 
@@ -356,22 +357,16 @@ out of every quorum. Re-sending the address it already has is a 400
 > `POST /cluster/remove`. Permanent learners are out of scope
 > (KNOWN_ISSUES.md R20).
 >
-> **"Caught up" is a single observation** of `MatchIndex[learner]` reaching the
-> leader's last log index, checked when a reply is handled. That is a
-> simplification of the dissertation's §4.2.1 criterion, which measures whether
-> the learner can *keep* up over several rounds rather than whether it is level
-> at one instant.
+> **"Caught up" means one round of replication** (dissertation §4.2.1): the
+> learner stores everything the leader's log held when an AppendEntries was sent,
+> and its reply arrived within an election timeout. Entries written in the
+> meantime belong to the next round, so a healthy learner is promoted under
+> sustained writes too (KNOWN_ISSUES.md R22, fixed).
 >
-> It never promotes a learner too early, but it can promote one late. The
-> leader's last index is read when the reply arrives, not when the request was
-> sent, so a client write that lands during the round trip moves the tail out
-> from under a learner that had caught up with everything the leader had when it
-> was asked. **Under sustained writes a healthy learner can trail the tail by one
-> round trip indefinitely and stay a learner until the write load pauses** — at
-> the first lull the next reply promotes it. In practice: add servers while write
-> load is low, or expect the promotion to happen at the next lull. Until then the
-> cluster is unaffected — the learner is counted by no quorum — but the
-> membership change is not finished, so no other change is accepted either.
+> A learner that never manages such a round stays a learner. The cluster is
+> unaffected — the learner is counted by no quorum — but the membership change is
+> not finished, so no other change is accepted until the learner catches up or is
+> removed.
 
 ---
 
