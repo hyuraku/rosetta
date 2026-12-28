@@ -714,6 +714,10 @@ func (rs *RaftState) replicateToPeer(
 		copy(entries, src)
 	}
 
+	// What this round has to deliver, and by when, for a learner to count as
+	// caught up.
+	roundTarget, roundStart := rs.lastAbsLogIndex(), rs.now()
+
 	rs.mu.RUnlock()
 
 	if sendSnapshot {
@@ -774,12 +778,12 @@ func (rs *RaftState) replicateToPeer(
 			rs.leader.NextIndex[peerID] = next
 		}
 		rs.updateCommitIndex()
-		// A learner that has just reached the end of the log is ready to become a
-		// voter (KNOWN_ISSUES.md R20). This runs after updateCommitIndex so that
-		// the very reply that commits the configuration which introduced the
-		// learner can also promote it, and inside the same rs.mu section that moved
-		// MatchIndex above.
-		rs.promoteCaughtUpLearnerLocked()
+		// A learner that has just completed a round is ready to become a voter
+		// (KNOWN_ISSUES.md R20, R22). This runs after updateCommitIndex so that the
+		// very reply that commits the configuration which introduced the learner can
+		// also promote it, and inside the same rs.mu section that moved MatchIndex
+		// above.
+		rs.promoteCaughtUpLearnerLocked(peerID, roundTarget, roundStart)
 	} else {
 		rs.handleReplicationConflict(peerID, reply)
 	}
@@ -887,16 +891,11 @@ func (rs *RaftState) sendSnapshotToPeer(
 	if next := rs.leader.MatchIndex[peerID] + 1; next > rs.leader.NextIndex[peerID] {
 		rs.leader.NextIndex[peerID] = next
 	}
-	// The other place a follower's progress moves, so the commit index and the
-	// learners are looked at again here too, in the order replicateToPeer does it
-	// (KNOWN_ISSUES.md R23, R20). A snapshot that happens to end at the leader's
-	// last log index is enough to promote a learner on its own.
-	//
-	// updateCommitIndex can commit a configuration without this node and step it
-	// down, which clears rs.leader. promoteCaughtUpLearnerLocked checks for that;
-	// anything added below has to as well.
+	// The other place a follower's progress moves, so the commit index is looked
+	// at again here too (KNOWN_ISSUES.md R23). That can commit a configuration
+	// without this node and step it down, which clears rs.leader; anything added
+	// below has to check for it.
 	rs.updateCommitIndex()
-	rs.promoteCaughtUpLearnerLocked()
 }
 
 // streamSnapshotToPeer sends one snapshot envelope to peerID as a sequence of

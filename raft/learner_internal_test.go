@@ -3,6 +3,7 @@ package raft
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 // Tests for the learner / non-voting catch-up phase (KNOWN_ISSUES.md R20, paper
@@ -245,26 +246,38 @@ func TestLearnersDoNotChangeQuorum(t *testing.T) {
 	}
 }
 
-// TestLearnerIsNotPromotedBeforeItCatchesUp and the test after it are the two
-// halves of the promotion rule, driven directly so the decision is observed
-// rather than waited for.
-func TestLearnerIsNotPromotedBeforeItCatchesUp(t *testing.T) {
-	rs := newLeaderWithLearner(t, "n2")
-	defer rs.Stop()
-	defer rs.mu.Unlock()
+// TestLearnerIsNotPromotedByAWeakRound and the test after it are the two halves
+// of the promotion rule, driven directly so the decision is observed rather than
+// waited for.
+func TestLearnerIsNotPromotedByAWeakRound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The round's target and how far the learner got, relative to the end of
+		// the log, and how long the round took.
+		target, match int
+		took          time.Duration
+	}{
+		{"it ended short of its target", 0, -1, 0},
+		{"it took an election timeout", 0, 0, DefaultTiming().ElectionTimeoutBase},
+		// The entry that admitted the learner is the last but one.
+		{"it began before the learner was admitted", -2, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := newLeaderWithLearner(t, "n2")
+			defer rs.Stop()
+			defer rs.mu.Unlock()
 
-	// One entry short of the leader's log.
-	rs.leader.MatchIndex["n2"] = rs.lastAbsLogIndex() - 1
-	before := len(rs.persistent.Log)
+			before := rs.lastAbsLogIndex()
+			rs.leader.MatchIndex["n2"] = before + tc.match
+			rs.promoteCaughtUpLearnerLocked("n2", before+tc.target, rs.now().Add(-tc.took))
 
-	rs.promoteCaughtUpLearnerLocked()
-
-	if len(rs.persistent.Log) != before {
-		t.Fatalf("a learner that is still behind was promoted: log grew from %d to %d",
-			before, len(rs.persistent.Log))
-	}
-	if cfg := rs.persistent.Config; !cfg.IsLearner("n2") || cfg.IsVoter("n2") {
-		t.Errorf("the configuration changed: %+v", cfg)
+			if got := rs.lastAbsLogIndex(); got != before {
+				t.Fatalf("the learner was promoted: the log grew from %d to %d", before, got)
+			}
+			if cfg := rs.persistent.Config; !cfg.IsLearner("n2") || cfg.IsVoter("n2") {
+				t.Errorf("the configuration changed: %+v", cfg)
+			}
+		})
 	}
 }
 
@@ -277,8 +290,14 @@ func TestCaughtUpLearnerIsPromotedThroughJointConsensus(t *testing.T) {
 	defer rs.Stop()
 	defer rs.mu.Unlock()
 
-	rs.leader.MatchIndex["n2"] = rs.lastAbsLogIndex()
-	rs.promoteCaughtUpLearnerLocked()
+	// The learner stores all that the leader had when the round began. An entry
+	// that arrived since then does not count against it (KNOWN_ISSUES.md R22).
+	target := rs.lastAbsLogIndex()
+	rs.leader.MatchIndex["n2"] = target
+	if _, err := rs.appendEntryLocked("written during the round", entryTypeCommand); err != nil {
+		t.Fatal(err)
+	}
+	rs.promoteCaughtUpLearnerLocked("n2", target, rs.now())
 
 	joint := rs.persistent.Config
 	if !joint.IsJoint() {

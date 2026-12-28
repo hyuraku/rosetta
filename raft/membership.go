@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 )
 
 // entryTypeConfig labels a cluster configuration entry in LogEntry.Type. Unlike
@@ -207,21 +208,6 @@ func (c *ClusterConfig) IsLearner(nodeID string) bool {
 	}
 	_, ok := c.Learners[nodeID]
 	return ok
-}
-
-// LearnerIDs returns the learners' IDs in a stable order, so that a leader
-// deciding which learner to promote makes the same choice on every reply rather
-// than one that depends on map iteration order.
-func (c *ClusterConfig) LearnerIDs() []string {
-	if c == nil {
-		return nil
-	}
-	ids := make([]string, 0, len(c.Learners))
-	for id := range c.Learners {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	return ids
 }
 
 // QuorumReached reports whether the set of servers in agree constitutes
@@ -704,27 +690,27 @@ func (rs *RaftState) advanceConfigChangeLocked() {
 // by appending the joint configuration C_old,new that moves it from Learners into
 // Voters. From there the ordinary transition takes over: advanceConfigChangeLocked
 // appends C_new once the joint configuration commits. Callers must hold rs.mu and
-// must have just advanced that learner's MatchIndex — the two callers are the
-// AppendEntries reply and the InstallSnapshot acknowledgement, both of which run
-// this inside the same critical section that moved MatchIndex, so the decision is
-// made against the log and commit index the reply was judged against.
+// must have just advanced the learner's MatchIndex. The one caller is the
+// AppendEntries reply, which runs this inside the same critical section, so the
+// decision is made against the commit index the reply was judged against.
 //
-// "Caught up" is one observation of MatchIndex[learner] >= lastAbsLogIndex(): the
-// learner stores everything the leader has. That is a deliberate simplification
-// of the dissertation's §4.2.1 criterion (several rounds of replication, the last
-// of which finishes within an election timeout), which measures whether the
-// learner can *keep* up rather than whether it is level right now.
+// "Caught up" is the dissertation's criterion (§4.2.1): the learner completed a
+// round of replication within an election timeout. A round copies everything that
+// was in the leader's log when it began — target, at startedAt — and since an
+// AppendEntries always carries the log to its end, one request is one round.
+// Entries that arrive during the round belong to the next one. Measuring against
+// them instead would never promote a learner on a cluster under steady writes:
+// there is always one more by the time the reply is in (KNOWN_ISSUES.md R22). The
+// commit index is no better a target, because a leader that is the only voter
+// commits its own writes at once.
 //
-// The simplification is safe but costs liveness under load, and the cost is not
-// only theoretical. lastAbsLogIndex() is read when the reply is handled, not when
-// the request was sent, so a client write that lands during the round trip moves
-// the tail out from under a learner that had in fact caught up with everything
-// the leader had when it was asked. On a cluster under sustained writes a
-// perfectly healthy learner can therefore trail the tail by one round trip
-// indefinitely and never be promoted until the write load pauses — at the first
-// lull the very next reply promotes it. So: an addition completes promptly on a
-// quiet cluster, and may wait for a lull on a busy one. It never promotes a
-// learner too early, which is the direction that would matter for safety.
+// So a promoted learner can lack what was written within the last election
+// timeout, which is no more than any follower may lack. It is not a safety
+// matter: from the joint configuration on, a quorum counts only what the new
+// voter has acknowledged.
+//
+// A snapshot acknowledgement is not a round: it ends at the snapshot's boundary,
+// not at the end of the log. The AppendEntries of the next tick decides.
 //
 // The append is refused unless the configuration that introduced the learner is
 // itself committed and non-joint, so §6's "one change at a time" still holds:
@@ -734,51 +720,49 @@ func (rs *RaftState) advanceConfigChangeLocked() {
 // advanceConfigChangeLocked does for C_new.
 //
 // Nothing here touches applyCh; the only append path is appendEntryLocked (B3).
-func (rs *RaftState) promoteCaughtUpLearnerLocked() {
+func (rs *RaftState) promoteCaughtUpLearnerLocked(peerID string, target int, startedAt time.Time) {
 	if rs.state != Leader || rs.leader == nil {
 		return
 	}
 
 	current, at := rs.currentConfigLocked()
-	if current == nil || len(current.Learners) == 0 {
+	if current == nil || !current.IsLearner(peerID) {
 		return
 	}
 	if current.IsJoint() || at > rs.volatile.CommitIndex {
 		return
 	}
-
-	lastIndex := rs.lastAbsLogIndex()
-	for _, learnerID := range current.LearnerIDs() {
-		if rs.leader.MatchIndex[learnerID] < lastIndex {
-			continue
-		}
-
-		newVoters := cloneAddrs(current.Voters)
-		newVoters[learnerID] = current.Learners[learnerID]
-		remaining := cloneAddrs(current.Learners)
-		delete(remaining, learnerID)
-		if len(remaining) == 0 {
-			remaining = nil
-		}
-
-		joint := &ClusterConfig{
-			Voters:    newVoters,
-			OldVoters: cloneAddrs(current.Voters),
-			Learners:  remaining,
-		}
-		index, err := rs.appendConfigEntryLocked(joint)
-		if err != nil {
-			rs.logger.Printf("promoteCaughtUpLearner: could not append the joint configuration "+
-				"promoting %s, leaving it a learner and retrying: %v", learnerID, err)
-			return
-		}
-		rs.syncLeaderPeersLocked()
-		rs.logger.Printf("Learner %s caught up at index %d; appended joint configuration "+
-			"old=%v new=%v at index %d", learnerID, lastIndex, joint.OldVoters, joint.Voters, index)
-		// One change at a time: whatever other learners exist wait for this
-		// promotion to finish.
+	// A round that began before the learner was admitted is a leftover from an
+	// earlier membership of the same server, and says nothing about this one.
+	if target < at {
 		return
 	}
+	if rs.leader.MatchIndex[peerID] < target || rs.now().Sub(startedAt) >= rs.timing.ElectionTimeoutBase {
+		return
+	}
+
+	newVoters := cloneAddrs(current.Voters)
+	newVoters[peerID] = current.Learners[peerID]
+	remaining := cloneAddrs(current.Learners)
+	delete(remaining, peerID)
+	if len(remaining) == 0 {
+		remaining = nil
+	}
+
+	joint := &ClusterConfig{
+		Voters:    newVoters,
+		OldVoters: cloneAddrs(current.Voters),
+		Learners:  remaining,
+	}
+	index, err := rs.appendConfigEntryLocked(joint)
+	if err != nil {
+		rs.logger.Printf("promoteCaughtUpLearner: could not append the joint configuration "+
+			"promoting %s, leaving it a learner and retrying: %v", peerID, err)
+		return
+	}
+	rs.syncLeaderPeersLocked()
+	rs.logger.Printf("Learner %s caught up with index %d; appended joint configuration "+
+		"old=%v new=%v at index %d", peerID, target, joint.OldVoters, joint.Voters, index)
 }
 
 // syncLeaderPeersLocked brings the per-peer replication state in line with the
