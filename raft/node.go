@@ -54,7 +54,11 @@ func NewRaftNodeWithPersister(
 
 	// Started through the state's spawn helper so Kill joins the event loop along
 	// with everything else it starts (KNOWN_ISSUES.md R19).
-	state.spawn(node.run)
+	if state.runtime != nil {
+		node.runOnEvents()
+	} else {
+		state.spawn(node.run)
+	}
 	return node, nil
 }
 

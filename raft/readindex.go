@@ -1,7 +1,6 @@
 package raft
 
 import (
-	"context"
 	"errors"
 )
 
@@ -124,7 +123,7 @@ func (rs *RaftState) confirmLeadership(
 				Entries:      nil,
 				LeaderCommit: leaderCommit,
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), appendEntriesTimeout)
+			ctx, cancel := rs.withTimeout(appendEntriesTimeout)
 			defer cancel()
 			reply, err := transport.SendAppendEntries(ctx, peer, args)
 			if err != nil {

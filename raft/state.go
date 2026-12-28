@@ -3,7 +3,6 @@ package raft
 import (
 	"fmt"
 	"log"
-	"math/rand"
 	"sync"
 	"time"
 )
@@ -153,7 +152,14 @@ type RaftState struct {
 	electionTimeout  time.Duration
 	heartbeatTimeout time.Duration
 	lastHeartbeat    time.Time
-	electionTimer    *time.Timer
+	electionTimer    Timer
+	electionTimerC   <-chan time.Time // nil when event-driven
+
+	// runtime is nil in production; see Runtime. onElectionTimeout is set only
+	// alongside it, by the RaftNode, before any timer can fire. Neither changes
+	// after construction.
+	runtime           Runtime
+	onElectionTimeout func()
 
 	applyCh   chan ApplyMsg
 	persister Persister
@@ -273,10 +279,10 @@ func (rs *RaftState) spawn(fn func()) bool {
 	rs.wg.Add(1)
 	rs.lifecycleMu.Unlock()
 
-	go func() {
+	rs.goFunc(func() {
 		defer rs.wg.Done()
 		fn()
-	}()
+	})
 	return true
 }
 
@@ -366,7 +372,6 @@ func NewRaftStateWithPersister(
 		persistent:        PersistentState{CurrentTerm: 0, VotedFor: nil, Log: make([]LogEntry, 0)},
 		volatile:          VolatileState{CommitIndex: 0, LastApplied: 0},
 		timing:            DefaultTiming(),
-		lastHeartbeat:     time.Now(),
 		applyCh:           applyCh,
 		applyNotify:       make(chan struct{}, 1),
 		snapshotChunkSize: defaultSnapshotChunkSize,
@@ -378,6 +383,7 @@ func NewRaftStateWithPersister(
 	for _, opt := range opts {
 		opt(rs)
 	}
+	rs.lastHeartbeat = rs.now()
 
 	// Randomized election timeout in [timing.ElectionTimeoutBase,
 	// timing.ElectionTimeoutBase+timing.ElectionTimeoutJitter) — this prevents
@@ -412,13 +418,16 @@ func NewRaftStateWithPersister(
 	// is what the truncation and snapshot paths rely on.
 	rs.recomputeConfigLocked()
 
-	rs.electionTimer = time.NewTimer(rs.electionTimeout)
+	rs.startElectionTimer()
 
 	// The applier is owned by the state, not by RaftNode, because RaftState is
 	// constructed on its own in tests and by callers that drive the RPC handlers
 	// directly; those paths must still see committed entries reach applyCh.
 	// Stop() (via RaftNode.Kill) is what ends it.
-	rs.spawn(rs.applier)
+	// An event-driven node has no such loop; notifyApplierLocked spawns the work.
+	if rs.runtime == nil {
+		rs.spawn(rs.applier)
+	}
 
 	return rs, nil
 }
@@ -628,7 +637,7 @@ func (rs *RaftState) resetElectionTimerLocked() {
 	// Randomize election timeout on each reset to prevent split votes
 	rs.electionTimeout = rs.randomElectionTimeoutLocked()
 	rs.electionTimer.Reset(rs.electionTimeout)
-	rs.lastHeartbeat = time.Now()
+	rs.lastHeartbeat = rs.now()
 }
 
 // randomElectionTimeoutLocked returns a freshly randomized election timeout in
@@ -637,8 +646,7 @@ func (rs *RaftState) resetElectionTimerLocked() {
 // field comment), so this needs no lock of its own; callers that read or write
 // other RaftState fields around the call still need rs.mu for those.
 func (rs *RaftState) randomElectionTimeoutLocked() time.Duration {
-	//nolint:gosec // G404: election timeout jitter does not need a crypto RNG
-	jitter := time.Duration(rand.Int63n(int64(rs.timing.ElectionTimeoutJitter)))
+	jitter := time.Duration(rs.int63n(int64(rs.timing.ElectionTimeoutJitter)))
 	return rs.timing.ElectionTimeoutBase + jitter
 }
 
@@ -652,7 +660,7 @@ func (rs *RaftState) HeartbeatInterval() time.Duration {
 }
 
 func (rs *RaftState) ElectionTimer() <-chan time.Time {
-	return rs.electionTimer.C
+	return rs.electionTimerC
 }
 
 func (rs *RaftState) initializeLeaderState() {
@@ -678,7 +686,7 @@ func (rs *RaftState) GetLeaderState() *LeaderState {
 func (rs *RaftState) UpdateLastHeartbeat() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.lastHeartbeat = time.Now()
+	rs.lastHeartbeat = rs.now()
 }
 
 func (rs *RaftState) GetLastHeartbeat() time.Time {

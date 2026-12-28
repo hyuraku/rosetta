@@ -3,7 +3,6 @@ package raft
 import (
 	"context"
 	"encoding/json"
-	"time"
 )
 
 type RequestVoteArgs struct {
@@ -120,9 +119,9 @@ func (rs *RaftState) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply)
 	// and the next candidate is heard. It has to precede the term adoption below,
 	// which is the very thing being suppressed.
 	if args.Term > rs.persistent.CurrentTerm && rs.currentLeader != "" &&
-		time.Since(rs.lastHeartbeat) < rs.timing.ElectionTimeoutBase {
+		rs.now().Sub(rs.lastHeartbeat) < rs.timing.ElectionTimeoutBase {
 		rs.logger.Printf("RequestVote: ignoring %s's request for term %d; heard from leader %s %v ago",
-			args.CandidateID, args.Term, rs.currentLeader, time.Since(rs.lastHeartbeat))
+			args.CandidateID, args.Term, rs.currentLeader, rs.now().Sub(rs.lastHeartbeat))
 		return
 	}
 
@@ -491,7 +490,7 @@ func (rs *RaftState) requestVoteFromPeer(
 		LastLogTerm:  lastLogTerm,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), requestVoteTimeout)
+	ctx, cancel := rs.withTimeout(requestVoteTimeout)
 	defer cancel()
 
 	reply, err := transport.SendRequestVote(ctx, peerID, args)
@@ -540,6 +539,10 @@ func (rs *RaftState) sendHeartbeats(transport RPCTransport) {
 	}
 
 	currentTerm := rs.persistent.CurrentTerm
+
+	// First, so that a leader that is its own majority commits the no-op in this
+	// same tick.
+	rs.retryNoOpLocked()
 
 	// Re-evaluate the commit index before sending. The leader's own log counts
 	// towards every quorum, so a configuration in which it is already its own
@@ -726,7 +729,7 @@ func (rs *RaftState) replicateToPeer(
 		LeaderCommit: commitIndex,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), appendEntriesTimeout)
+	ctx, cancel := rs.withTimeout(appendEntriesTimeout)
 	defer cancel()
 
 	reply, err := transport.SendAppendEntries(ctx, peerID, args)
@@ -990,7 +993,7 @@ func (rs *RaftState) sendSnapshotChunk(
 
 	// The timeout bounds one chunk, which is the point of chunking: a slow link
 	// no longer has to move a whole snapshot within a single RPC deadline.
-	ctx, cancel := context.WithTimeout(context.Background(), installSnapshotTimeout)
+	ctx, cancel := rs.withTimeout(installSnapshotTimeout)
 	defer cancel()
 	return transport.SendInstallSnapshot(ctx, peerID, args)
 }

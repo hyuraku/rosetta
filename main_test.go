@@ -43,8 +43,10 @@ func newTestHTTPServer(t *testing.T) *HTTPServer {
 
 	hs := NewHTTPServer(kvs, node, cfg)
 	t.Cleanup(func() {
-		kvs.Close()
+		// Kill before Close, as in main.go: Close closes applyCh, and only Kill
+		// guarantees that the applier has stopped sending on it.
 		node.Kill()
+		kvs.Close()
 	})
 	return hs
 }
