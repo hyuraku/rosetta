@@ -2,6 +2,7 @@ package raft
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -537,4 +538,68 @@ func TestInstallSnapshotChunkResetsElectionTimer(t *testing.T) {
 		t.Fatal("a non-final chunk did not reset the election timer")
 	}
 	receiver.assertUntouched(t, "after the first chunk")
+}
+
+// manualClock is a Runtime whose time moves only when a test says so, and whose
+// timers never fire.
+type manualClock struct{ now time.Time }
+
+func (c *manualClock) Now() time.Time                      { return c.now }
+func (*manualClock) Int63n(int64) int64                    { return 0 }
+func (*manualClock) Go(fn func())                          { go fn() }
+func (*manualClock) AfterFunc(time.Duration, func()) Timer { return stoppedTimer{} }
+
+func (*manualClock) WithTimeout(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), d)
+}
+
+type stoppedTimer struct{}
+
+func (stoppedTimer) Reset(time.Duration) bool { return false }
+func (stoppedTimer) Stop() bool               { return false }
+
+// TestStalledSnapshotIsDropped is the R25 regression test: a transfer that stops
+// half way while its leader stays the leader must not hold its bytes for good.
+func TestStalledSnapshotIsDropped(t *testing.T) {
+	clock := &manualClock{now: time.Unix(0, 0)}
+	node, err := NewRaftNodeWithPersister("n1", []string{"n1", "n2"}, NewMockTransport(),
+		make(chan ApplyMsg, 1), nil, WithRuntime(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Kill()
+
+	send := func(offset int) (expects int) {
+		reply := &InstallSnapshotReply{}
+		node.state.InstallSnapshot(&InstallSnapshotArgs{
+			Term: 1, LeaderID: "n2", LastIncludedIndex: 5, LastIncludedTerm: 1, Offset: offset, Data: []byte("0123"),
+		}, reply)
+		return reply.Offset
+	}
+	held := func() bool {
+		node.state.mu.RLock()
+		defer node.state.mu.RUnlock()
+		return node.state.pendingChunks != nil
+	}
+
+	// Each chunk buys the transfer a full timeout.
+	for i := range 3 {
+		if got := send(4 * i); got != 4*(i+1) {
+			t.Fatalf("chunk %d: the receiver expects offset %d next, want %d", i, got, 4*(i+1))
+		}
+		clock.now = clock.now.Add(snapshotIdleTimeout - time.Nanosecond)
+		node.handleTick()
+		if !held() {
+			t.Fatalf("the transfer was dropped less than %v after chunk %d", snapshotIdleTimeout, i)
+		}
+	}
+
+	clock.now = clock.now.Add(time.Nanosecond)
+	node.handleTick()
+	if held() {
+		t.Fatalf("a transfer with no chunk for %v is still held", snapshotIdleTimeout)
+	}
+	if got := send(12); got != 0 {
+		t.Fatalf("a chunk of the dropped transfer was answered with offset %d, want 0 (start over)", got)
+	}
 }

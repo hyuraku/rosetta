@@ -35,6 +35,11 @@ const (
 	// installSnapshotTimeout bounds a single InstallSnapshot RPC — that is, one
 	// chunk, not a whole snapshot transfer.
 	installSnapshotTimeout = 5 * time.Second
+	// snapshotIdleTimeout is how long a receiver keeps an unfinished snapshot
+	// without getting another chunk of it. It must exceed installSnapshotTimeout:
+	// until then the leader may still be waiting for a chunk that is merely slow.
+	// Past that it has given up and would start over from offset 0 anyway.
+	snapshotIdleTimeout = 2 * installSnapshotTimeout
 	// minElectionTimeout is DefaultTiming's election timeout base, kept as a
 	// named constant for tests. RequestVote's disruption check (paper §6,
 	// "Servers disregard RequestVote RPCs when they believe a current leader
@@ -254,6 +259,7 @@ type snapshotAssembly struct {
 	lastIncludedIndex int
 	lastIncludedTerm  int
 	buf               []byte
+	lastChunkAt       time.Time // when buf last grew
 }
 
 // matches reports whether args continues this assembly: same sender, same term,
@@ -274,6 +280,20 @@ func (rs *RaftState) discardSnapshotAssemblyLocked(reason string) {
 	rs.logger.Printf("InstallSnapshot: discarding %d buffered bytes of the snapshot at index %d from %s (%s)",
 		len(rs.pendingChunks.buf), rs.pendingChunks.lastIncludedIndex, rs.pendingChunks.leaderID, reason)
 	rs.pendingChunks = nil
+}
+
+// dropStalledSnapshot frees a partially received snapshot whose next chunk has
+// not come for snapshotIdleTimeout. Every other way out of a transfer needs a
+// message from some leader or a shutdown, so a leader that just stops sending,
+// or a node cut off from it, would leave the bytes here for good (KNOWN_ISSUES.md
+// R25). Called on every tick. If the transfer goes on after all, its next chunk
+// is answered with offset 0 and the leader starts over.
+func (rs *RaftState) dropStalledSnapshot() {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.pendingChunks != nil && rs.now().Sub(rs.pendingChunks.lastChunkAt) >= snapshotIdleTimeout {
+		rs.discardSnapshotAssemblyLocked("no further chunk arrived in time")
+	}
 }
 
 // spawn starts fn in a goroutine that Stop will wait for, and reports whether it
