@@ -58,6 +58,10 @@ type Network struct {
 	lastID    uint64
 	trace     []NetworkEvent
 	onEvent   func(NetworkEvent) // may be nil
+
+	// extraDelay, if set, is added to a message's random delay, so a test can
+	// make one kind of message slow.
+	extraDelay func(Message) time.Duration
 }
 
 // NewNetwork returns a Network with no nodes that delivers through scheduler.
@@ -110,6 +114,9 @@ func (n *Network) Send(from, to string, payload any) {
 	if dropped || n.isolated[from] || n.isolated[to] {
 		n.record(Dropped, m)
 		return
+	}
+	if n.extraDelay != nil {
+		delay += n.extraDelay(m)
 	}
 	n.scheduler.After(delay, func() {
 		n.record(Delivered, m)

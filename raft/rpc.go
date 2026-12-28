@@ -575,54 +575,105 @@ func (rs *RaftState) sendHeartbeats(transport RPCTransport) {
 		return
 	}
 
-	// Claim each peer's replication slot before spawning, and skip the peers that
-	// still have a round outstanding. Claiming under the same lock that reads the
-	// term and commit index is what makes the serialization airtight: two ticks
-	// cannot both see a peer idle.
-	targets := make([]string, 0, len(peers))
-	for _, peer := range peers {
-		if rs.leader.inFlight[peer] {
-			continue
-		}
-		rs.leader.inFlight[peer] = true
-		targets = append(targets, peer)
-	}
+	// Claimed under the same lock that reads the term and commit index, which is
+	// what makes the serialization airtight: two ticks cannot both see a peer idle.
+	jobs := rs.claimReplicationLocked(transport, peers, currentTerm, commitIndex)
 	rs.mu.Unlock()
 
-	for _, peer := range targets {
-		// The slot was claimed above; if shutdown has already begun and nothing
-		// is started, hand it back rather than leaving the peer marked busy.
-		if !rs.spawn(func() { rs.replicatePeerOnce(transport, peer, currentTerm, commitIndex) }) {
-			rs.releaseReplicationSlot(peer)
+	// This is the one place a leader spawns replication work, which is what lets
+	// shutdown account for it: everything starts through rs.spawn, so Stop joins it
+	// all and Kill cannot return while a round is still running (KNOWN_ISSUES.md
+	// R19).
+	for _, job := range jobs {
+		// If shutdown has already begun and nothing is started, hand the slot back
+		// rather than leaving the peer marked busy.
+		if !rs.spawn(func() { defer job.release(); job.run() }) {
+			job.release()
 		}
 	}
 }
 
-// replicatePeerOnce runs one replication round against peerID and releases that
-// peer's slot when it returns, so the next tick can schedule another round.
-//
-// This is the one place a leader spawns replication work, which is what lets
-// shutdown account for it: sendHeartbeats starts every round through rs.spawn,
-// so Stop joins them all and Kill cannot return while a round is still running
-// (KNOWN_ISSUES.md R19).
-func (rs *RaftState) replicatePeerOnce(
-	transport RPCTransport,
-	peerID string,
-	currentTerm, commitIndex int,
-) {
-	defer rs.releaseReplicationSlot(peerID)
-	rs.replicateToPeer(transport, peerID, currentTerm, commitIndex)
+// replicationJob is work for one peer whose slot has been claimed. release gives
+// the claim back and must be called once, whether or not run was.
+type replicationJob struct{ run, release func() }
+
+// claimReplicationLocked claims the slot of every peer this tick can send
+// something to and returns what to send: a replication round to an idle peer, a
+// bare heartbeat to one that is receiving a snapshot. Callers must hold rs.mu and
+// be the leader.
+func (rs *RaftState) claimReplicationLocked(
+	transport RPCTransport, peers []string, currentTerm, commitIndex int,
+) []replicationJob {
+	jobs := make([]replicationJob, 0, len(peers))
+	for _, peer := range peers {
+		slot := rs.leader.inFlight[peer]
+		if slot == nil {
+			slot = &peerSlot{}
+			rs.leader.inFlight[peer] = slot
+		}
+		switch {
+		case slot.heartbeat:
+			// Not even a new round: its AppendEntries would overlap this one.
+		case !slot.round:
+			slot.round = true
+			jobs = append(jobs, replicationJob{
+				run:     func() { rs.replicateToPeer(transport, peer, currentTerm, commitIndex) },
+				release: func() { rs.releaseRound(slot) },
+			})
+		case slot.snapshot:
+			slot.heartbeat = true
+			jobs = append(jobs, replicationJob{
+				run:     func() { rs.sendBareHeartbeat(transport, peer, currentTerm) },
+				release: func() { rs.releaseHeartbeat(slot) },
+			})
+		}
+	}
+	return jobs
 }
 
-// releaseReplicationSlot marks peerID as idle again. A demotion in the meantime
-// drops the whole LeaderState, and a later election builds a fresh one, so there
-// is nothing to release in that case.
-func (rs *RaftState) releaseReplicationSlot(peerID string) {
+// releaseRound frees slot for the peer's next round.
+func (rs *RaftState) releaseRound(slot *peerSlot) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	if rs.leader != nil {
-		delete(rs.leader.inFlight, peerID)
+	slot.round, slot.snapshot = false, false
+}
+
+func (rs *RaftState) releaseHeartbeat(slot *peerSlot) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	slot.heartbeat = false
+}
+
+// markSnapshotRound notes that peerID's round is a snapshot transfer, from which
+// point ticks send the peer bare heartbeats.
+func (rs *RaftState) markSnapshotRound(peerID string, currentTerm int) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.leader == nil || rs.persistent.CurrentTerm != currentTerm {
+		return
 	}
+	if slot := rs.leader.inFlight[peerID]; slot != nil {
+		slot.snapshot = true
+	}
+}
+
+// sendBareHeartbeat tells peerID that its leader is alive while a snapshot is on
+// its way there. A single chunk may take longer than an election timeout, and a
+// follower that hears nothing meanwhile campaigns, which deposes this leader and
+// throws the transfer away (KNOWN_ISSUES.md R24).
+//
+// It says nothing about the log: PrevLogIndex 0 matches any log, and there are
+// no entries and no commit index, none of which the follower could use before it
+// has the snapshot. For the same reason the reply does not touch
+// NextIndex/MatchIndex, which stay the snapshot round's alone to move.
+func (rs *RaftState) sendBareHeartbeat(transport RPCTransport, peerID string, currentTerm int) {
+	ctx, cancel := rs.withTimeout(appendEntriesTimeout)
+	defer cancel()
+	reply, err := transport.SendAppendEntries(ctx, peerID, &AppendEntriesArgs{Term: currentTerm, LeaderID: rs.nodeID})
+	if err != nil {
+		return
+	}
+	rs.stepDownIfHigherTerm(reply.Term, "sendBareHeartbeat")
 }
 
 // clampNextIndexIfStale corrects peerID's NextIndex down to one past the live
@@ -662,7 +713,7 @@ func (rs *RaftState) replicateToPeer(
 	// stale NextIndex from silently pinning every future round to zero new
 	// entries (which a merely-local clamp would do, since it would recompute
 	// the same "one past the log's current end" on every round without ever
-	// correcting what sendHeartbeats/replicatePeerOnce actually schedules from).
+	// correcting what sendHeartbeats actually schedules from).
 	rs.clampNextIndexIfStale(peerID)
 
 	rs.mu.RLock()
@@ -850,6 +901,7 @@ func (rs *RaftState) sendSnapshotToPeer(
 		// Log compaction not wired up; nothing to send.
 		return
 	}
+	rs.markSnapshotRound(peerID, currentTerm)
 	snapshot, err := snapshotter.ReadSnapshot()
 	if err != nil || snapshot == nil {
 		return
@@ -903,13 +955,11 @@ func (rs *RaftState) sendSnapshotToPeer(
 // whether it has installed the snapshot. Every chunk names the same envelope, so
 // the follower can only assemble one generation (KNOWN_ISSUES.md R4/R15).
 //
-// The whole transfer runs inside this peer's single in-flight replication slot,
-// so a snapshot still blocks heartbeats to that follower for its duration. What
-// chunking changes is that the slot is now held by a series of short RPCs rather
-// than one long one, and the checks between them let the transfer be abandoned
-// promptly instead of after a five-second timeout. Freeing the slot entirely
-// during a snapshot is a separate change (PR #26 follow-up) and out of scope
-// here.
+// The whole transfer is one round of this peer's replication slot, so no entries
+// go to the follower meanwhile, only bare heartbeats (KNOWN_ISSUES.md R24). What
+// chunking changes is that the slot is held by a series of short RPCs rather than
+// one long one, and the checks between them let the transfer be abandoned
+// promptly instead of after a five-second timeout.
 //
 // Between chunks, and never in the middle of one, the transfer is abandoned when
 // shutdown has begun or this node is no longer the leader of currentTerm.
