@@ -510,3 +510,55 @@ func TestSendSnapshotSkipsStaleEnvelope(t *testing.T) {
 		t.Fatalf("MatchIndex[%s] = %d, want it left at 0", peerID, got)
 	}
 }
+
+// TestSnapshotAckReevaluatesCommitIndex is the R23 regression test: the snapshot
+// acknowledgement moves MatchIndex just as an AppendEntries reply does, so it has
+// to look at the commit index too, not leave that to the next tick.
+//
+// The state is set up by hand. A running leader never gets here, because its
+// snapshot covers only what it has already committed; the test pins down that the
+// two reply paths follow one rule.
+func TestSnapshotAckReevaluatesCommitIndex(t *testing.T) {
+	const (
+		peerID = "n3"
+		term   = 4
+	)
+	rs, stop := newLeaderWithLog(t, peerID, term, 3)
+	defer stop()
+	snapshotter := &generationSnapshotter{
+		current: &SnapshotData{LastIncludedIndex: 3, LastIncludedTerm: term, Data: []byte("state")},
+	}
+
+	rs.sendSnapshotToPeer(&captureTransport{}, peerID, term, 1, snapshotter)
+
+	if match, _, commit := rs.peerProgress(peerID); match != 3 || commit != 3 {
+		t.Fatalf("after the snapshot was acknowledged: MatchIndex = %d, CommitIndex = %d, want 3 and 3", match, commit)
+	}
+}
+
+// TestSnapshotAckMayDemoteTheLeader covers what the commit re-evaluation can lead
+// to: committing a configuration without this node makes it step down, which
+// drops the leader state while the acknowledgement is still being handled.
+func TestSnapshotAckMayDemoteTheLeader(t *testing.T) {
+	const (
+		peerID = "n3"
+		term   = 4
+	)
+	rs, stop := newLeaderWithLog(t, peerID, term, 0)
+	defer stop()
+	rs.mu.Lock()
+	index, err := rs.appendConfigEntryLocked(NewClusterConfig([]string{peerID}))
+	rs.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotter := &generationSnapshotter{
+		current: &SnapshotData{LastIncludedIndex: index, LastIncludedTerm: term, Data: []byte("state")},
+	}
+
+	rs.sendSnapshotToPeer(&captureTransport{}, peerID, term, 1, snapshotter)
+
+	if state := rs.GetNodeState(); state != Follower {
+		t.Fatalf("node state = %v after committing a configuration without it, want Follower", state)
+	}
+}
