@@ -566,13 +566,13 @@ Create official client libraries for easy integration.
 
 ### 12.5. Follow-ups filed after the 2026-09 re-audit work
 **Priority:** 🟢 Low (all P3)
-**Status:** Open — filed 2026-09-07 during the R20 work (PR #33), none started
+**Status:** In progress — filed 2026-09-07 during the R20 work (PR #33)
 
 Defects with a KNOWN_ISSUES.md ID (details, evidence and a suggested fix are in
 the R21–R26 rows there; recommended order is smallest change first):
-- [ ] R21 — `main_test.go`'s `newTestHTTPServer` cleanup runs `kvs.Close()`
+- [x] R21 — `main_test.go`'s `newTestHTTPServer` cleanup ran `kvs.Close()`
       before `node.Kill()`, the reverse of the R19 shutdown order; the source of
-      the rare `-race` failure of `TestHandleKVBatchPathReturns501`. Two lines.
+      the rare `-race` failure of `TestHandleKVBatchPathReturns501` — `0c467a1`
 - [ ] R23 — `sendSnapshotToPeer` advances `MatchIndex` but does not call
       `updateCommitIndex`, so a commit reached only through a snapshot ACK waits
       for the next heartbeat tick. One line, plus the same leader re-check that
@@ -638,7 +638,7 @@ Code-quality items without an ID (no behavior defect):
 - [x] Basic Raft implementation
 - [x] Key-value operations
 - [x] Persistence
-- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). The follow-ups R21-R26 filed on 2026-09-07 are open, but they are P3 liveness/resource/test items, not safety violations (item 12.5). That is not a claim that unaudited paths are clean
+- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). Of the follow-ups filed on 2026-09-07, R22-R26 are open, but they are P3 liveness/resource items, not safety violations (item 12.5). That is not a claim that unaudited paths are clean
 - [x] Log compaction reworked and wired
 - [ ] Monitoring
 - [x] Documentation verified against code (2026-07 overhaul)
