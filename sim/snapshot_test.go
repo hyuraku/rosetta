@@ -27,32 +27,40 @@ func TestFollowerDoesNotCampaignDuringASlowSnapshot(t *testing.T) {
 	}
 }
 
-func transferSlowly(t *testing.T, chunkDelay time.Duration) {
-	c := NewCluster(1, &ClusterConfig{
+// newClusterWithLaggard returns a cluster in which one follower is down and
+// lacks a write that the leader has compacted away. Nothing is on its way to the
+// follower, so once restarted it needs the snapshot, which is chunks long and
+// ends at index last, the end of the leader's log.
+func newClusterWithLaggard(t *testing.T, chunks int) (c *Cluster, leader, laggard string, last int) {
+	c = NewCluster(1, &ClusterConfig{
 		NodeIDs: []string{"A", "B", "C"},
 		Network: NetworkConfig{MinDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond},
 	})
-	defer c.Close()
+	t.Cleanup(c.Close)
 	must(t, writeUntilCommitted(c, "first", c.nodeIDs))
-	leader := c.elections[len(c.elections)-1].Node
-	lagging := c.nodeIDs[slices.IndexFunc(c.nodeIDs, func(id string) bool { return id != leader })]
+	leader = c.elections[len(c.elections)-1].Node
+	laggard = c.nodeIDs[slices.IndexFunc(c.nodeIDs, func(id string) bool { return id != leader })]
 
-	// The follower misses a write that the leader then compacts away. Wait until
-	// nothing carrying that write is on its way to the follower any more.
-	c.Crash(lagging)
+	c.Crash(laggard)
 	must(t, writeUntilCommitted(c, "second", []string{leader}))
-	c.Isolate(lagging)
+	c.Isolate(laggard)
 	if _, err := c.RunUntil(100*time.Millisecond, func() bool { return false }); err != nil {
 		t.Fatal(err)
 	}
-	c.Reconnect(lagging)
+	c.Reconnect(laggard)
 	state := c.nodes[leader].GetRaftState()
-	last, term := c.nodes[leader].GetLogLength(), state.GetCurrentTerm()
-	const chunks = 3
+	last = c.nodes[leader].GetLogLength()
 	state.SetSnapshotter(&savedSnapshot{raft.SnapshotData{
-		LastIncludedIndex: last, LastIncludedTerm: term, Data: make([]byte, chunks*64*1024),
+		LastIncludedIndex: last, LastIncludedTerm: state.GetCurrentTerm(), Data: make([]byte, chunks*64*1024),
 	}})
 	must(t, state.TruncateLogTo(last))
+	return c, leader, laggard, last
+}
+
+func transferSlowly(t *testing.T, chunkDelay time.Duration) {
+	const chunks = 3
+	c, leader, lagging, last := newClusterWithLaggard(t, chunks)
+	term := c.nodes[leader].GetRaftState().GetCurrentTerm()
 
 	c.network.extraDelay = func(m Message) time.Duration {
 		if _, ok := m.Payload.(rpcMessage).body.(*raft.InstallSnapshotArgs); ok {
@@ -80,6 +88,41 @@ func transferSlowly(t *testing.T, chunkDelay time.Duration) {
 		return entry != nil && entry.Command == "third"
 	})
 	checkOneRoundPerPeer(t, c.network.trace[from:], lagging)
+}
+
+// KNOWN_ISSUES.md R28: a follower that restarts while the last chunk is on its
+// way has lost the others, so it cannot install the snapshot, but its reply looks
+// the same as if it had. The leader must not count it as having the data.
+func TestSnapshotWithLostChunksIsNotCounted(t *testing.T) {
+	c, leader, lagging, last := newClusterWithLaggard(t, 3)
+	term := c.nodes[leader].GetRaftState().GetCurrentTerm()
+
+	lastChunks := 0
+	c.network.extraDelay = func(m Message) time.Duration {
+		if args, ok := m.Payload.(rpcMessage).body.(*raft.InstallSnapshotArgs); ok && args.Done {
+			lastChunks++
+			return 50 * time.Millisecond
+		}
+		return 0
+	}
+	c.Restart(lagging)
+	mustReach(t, c, "last chunk", time.Second, func() bool { return lastChunks == 1 })
+	c.Crash(lagging)
+	c.Restart(lagging)
+
+	mustReach(t, c, "proof that "+lagging+" has the snapshot", time.Second, func() bool {
+		if got := c.nodes[leader].GetRaftState().GetCurrentTerm(); got != term {
+			t.Fatalf("%s moved to term %d, want it to lead term %d throughout", leader, got, term)
+		}
+		match, has := c.nodes[leader].GetRaftState().GetLeaderState().MatchIndex[lagging], c.nodes[lagging].GetLogLength()
+		if match > has {
+			t.Fatalf("at %v the leader counts %s up to index %d, but its log ends at %d", c.Now(), lagging, match, has)
+		}
+		return match == last
+	})
+	if lastChunks != 2 {
+		t.Fatalf("the snapshot was sent to its end %d times, want 2: once in vain and once more", lastChunks)
+	}
 }
 
 // checkOneRoundPerPeer fails if two RPCs that can move the leader's idea of

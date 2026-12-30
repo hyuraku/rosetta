@@ -1,7 +1,8 @@
 # Log Compaction and Snapshotting
 
 > Last verified: 2026-09-06 against commit `e183622` (heartbeats during a snapshot
-> transfer and dropping a stalled one: 2026-12-28 against `8b3152c`).
+> transfer and dropping a stalled one: 2026-12-28 against `8b3152c`; what the
+> leader concludes from a reply: 2026-12-30 against `318a3e8`).
 
 This document describes the log compaction and snapshotting features in Rosetta, which are intended to prevent unbounded log growth and enable efficient operation over long periods.
 
@@ -352,7 +353,9 @@ InstallSnapshot RPC is intended to be used when:
 >
 > **Heartbeats during a transfer** (R24, fixed in `545e193`): the slot is held for the whole transfer, so no log entries go to that follower meanwhile. Every tick does send it an empty AppendEntries alongside, with at most one outstanding. Without those, a chunk that took longer than an election timeout to arrive made the follower campaign and depose the leader. Their replies are read only for a higher term and never move `NextIndex`/`MatchIndex`.
 >
-> Everything the RPC asserts about the snapshot comes from one envelope (R4, fixed in `f53617e`): `Snapshotter.ReadSnapshot` returns a `*raft.SnapshotData` holding `LastIncludedIndex`, `LastIncludedTerm` and `Data` from a single atomic `snapshot.json` read, and `sendSnapshotToPeer` builds `InstallSnapshotArgs` — and the follower's `MatchIndex`/`NextIndex` on success — from that value alone. The boundary `replicateToPeer` samples under `rs.mu.RLock` is used only to decide *whether* to send a snapshot; `nextIndex` is carried across so a snapshot ending before the entry the follower already has is skipped rather than shipped (it would drag that follower's match index backwards). Previously the boundary came from the sampled state and the bytes from a later, unlocked read, so a compaction in between produced an RPC claiming one generation's boundary for another's payload.
+> **What the leader concludes from the replies** (R28 and R29, fixed in `3390782` and `318a3e8`): nothing about whether the snapshot was installed. A follower that failed to save it, or lost the earlier chunks in a restart, answers the last chunk just like one that installed it, and one that already has the snapshot refuses the first chunk. So whenever a transfer ends with an answer, the leader only sets `NextIndex` to one past the snapshot's boundary. The next AppendEntries then has the boundary as its `PrevLogIndex`: if it is accepted, that proves what the follower has and moves `MatchIndex`; if it is refused, `NextIndex` goes back and the snapshot is sent again. A transfer that ends in a failed RPC changes nothing.
+>
+> Everything the RPC asserts about the snapshot comes from one envelope (R4, fixed in `f53617e`): `Snapshotter.ReadSnapshot` returns a `*raft.SnapshotData` holding `LastIncludedIndex`, `LastIncludedTerm` and `Data` from a single atomic `snapshot.json` read, and `sendSnapshotToPeer` builds `InstallSnapshotArgs` — and the follower's next `NextIndex` — from that value alone. The boundary `replicateToPeer` samples under `rs.mu.RLock` is used only to decide *whether* to send a snapshot; `nextIndex` is carried across so a snapshot ending before the entry the follower already has is skipped rather than shipped (it could not move that follower forward). Previously the boundary came from the sampled state and the bytes from a later, unlocked read, so a compaction in between produced an RPC claiming one generation's boundary for another's payload.
 
 ## Troubleshooting
 

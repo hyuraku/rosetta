@@ -1,6 +1,6 @@
 # Raft論文実装状況比較
 
-> 最終検証: 2026-09-07 against commit `61daab8`（選挙タイマーの抜粋は 2026-12-24、`19d50b4` の上の変更に対して、no-op の再試行（R27）は同日、`50fc1fa` の上の変更に対して、learner の昇格判定（R22）と persist 失敗の応答（R26）、snapshot 転送中の heartbeat（R24）は 2026-12-28、`545e193` に対して更新）
+> 最終検証: 2026-09-07 against commit `61daab8`（選挙タイマーの抜粋は 2026-12-24、`19d50b4` の上の変更に対して、no-op の再試行（R27）は同日、`50fc1fa` の上の変更に対して、learner の昇格判定（R22）と persist 失敗の応答（R26）、snapshot 転送中の heartbeat（R24）は 2026-12-28、`545e193` に対して、snapshot の応答の扱い（R28・R29）は 2026-12-30、`318a3e8` に対して更新）
 
 本ドキュメントは [Raft論文](https://raft.github.io/raft.pdf) の内容と rosetta プロジェクトの実装状況を比較したものです。本プロジェクトは学習目的の実装であり、既知の安全性違反は `KNOWN_ISSUES.md`（`docs/safety-review-2026-07-07.md` および `docs/raft-audit-2026-09-06.md` の再監査結果を反映した現在のステータス表）に集約されています。
 
@@ -19,7 +19,7 @@
 
 （A1〜E2 の ID は see ../KNOWN_ISSUES.md を参照。R1〜R18 は 2026-09-06 再監査 `docs/raft-audit-2026-09-06.md` で新規に確認された ID、R19 以降はその修正作業中に見つかった ID で、詳細は KNOWN_ISSUES.md のグループ R を参照）
 
-> **現在の未修正**: R28（follower に入っていない snapshot を leader が「入った」とみなす。P3、2026-12-28 起票）。監査由来の R1–R20 も、R20 の実装・審査（2026-09-07）で起票したフォローアップ R21–R26 も、すべて解消。B3（`applyCh` への送信を `rs.mu` 保持のまま行う liveness 問題）と R19（`Kill` が goroutine の終了を待たない）は解消した（`f873d9b` / `7c96f14` / `13570d5`）。監査が P0 とした R1–R5 はすべて解消し（`2c26b9a` / `c362ae4` / `0695b95` / `f53617e` / `156510a`）、P1 の R6 と data race 2 件（E1/E2）も解消した（`ac93fcb` / `c5fdc0f` / `7e3eb61`）。KV/client/API 細部の R9–R12（`29bf047` / `73e744f` / `e71926a` / `9d411ba`）と、AppendEntries の境界 term 検査・commit 上限の R13（`f0b0ba9` / `4d81414` / `ae33b52` / `87234ad`）と、InstallSnapshot の chunk 転送（R15・`c8c87d0` / `3ad0220` / `b3fbdbb`）も解消した。R14（joint consensus による動的メンバーシップ）も解消した（`9da332c` / `3a82a6a` / `49e513e` / `54fba63`）。R16（設定の raft への配線、`5aff2e6`）と R18（benchmark/examples の契約、`3438f81`）も解消し、最後に残っていた R20（learner／non-voting member の追いつき段階、`37a60f5` / `40f92cf`）も解消した。ただしこれは起票済みの ID についての話であって、監査されていない経路が無いことの証明ではない。本プロジェクトは教育用途であり、本番運用可ではない。
+> **現在の未修正**: 起票済みの ID には無い。監査由来の R1–R20 も、R20 の実装・審査（2026-09-07）で起票したフォローアップ R21–R26 も、その修正中に見つけた R28（`3390782`）と R29（`318a3e8`）も、すべて解消。B3（`applyCh` への送信を `rs.mu` 保持のまま行う liveness 問題）と R19（`Kill` が goroutine の終了を待たない）は解消した（`f873d9b` / `7c96f14` / `13570d5`）。監査が P0 とした R1–R5 はすべて解消し（`2c26b9a` / `c362ae4` / `0695b95` / `f53617e` / `156510a`）、P1 の R6 と data race 2 件（E1/E2）も解消した（`ac93fcb` / `c5fdc0f` / `7e3eb61`）。KV/client/API 細部の R9–R12（`29bf047` / `73e744f` / `e71926a` / `9d411ba`）と、AppendEntries の境界 term 検査・commit 上限の R13（`f0b0ba9` / `4d81414` / `ae33b52` / `87234ad`）と、InstallSnapshot の chunk 転送（R15・`c8c87d0` / `3ad0220` / `b3fbdbb`）も解消した。R14（joint consensus による動的メンバーシップ）も解消した（`9da332c` / `3a82a6a` / `49e513e` / `54fba63`）。R16（設定の raft への配線、`5aff2e6`）と R18（benchmark/examples の契約、`3438f81`）も解消し、最後に残っていた R20（learner／non-voting member の追いつき段階、`37a60f5` / `40f92cf`）も解消した。ただしこれは起票済みの ID についての話であって、監査されていない経路が無いことの証明ではない。本プロジェクトは教育用途であり、本番運用可ではない。
 
 ---
 
@@ -125,6 +125,9 @@ term/commit index を読むのと同じ `rs.mu` 臨界区間で立てて busy �
 失敗経路は従来どおり `NextIndex` を下げます）。snapshot 転送も 1 つの round で、終わるまで
 エントリは送りませんが、その間は tick ごとに空の AppendEntries を並行して送り、follower が
 立候補しないようにします（R24 解消・`545e193`）。この heartbeat の応答は進捗に触れません。
+`MatchIndex` を進めるのは AppendEntries の成功応答だけです。snapshot の応答からは follower が
+snapshot を持っているかどうかが分からないので、`NextIndex` を境界の先へ進めるだけにして、次の
+AppendEntries の `PrevLogIndex` 照合で確かめます（R28・R29 解消・`3390782` / `318a3e8`）。
 
 #### Fast Rollback最適化 ✅ 実装済み
 
@@ -295,7 +298,7 @@ RPC 構造体・スナップショット取得（`TakeSnapshot`/`TruncateLogTo`�
 see ../KNOWN_ISSUES.md (A1〜A8)。2026-09-06 再監査分の解消状況:
 
 - **R3（✅ 解消・`0695b95`）Raft state と KV snapshot の世代整合**: 受信ハンドラは「①KV payload を `Snapshotter.InstallSnapshot` で durable 化 → ②Raft 境界を persist → ③`applyCh` でメモリ適用」の順序不変条件を守ります（`RaftState.InstallSnapshot` の doc comment に明記）。2 ファイル間の atomicity は依然ありませんが、この順序により crash は必ず「snapshot が Raft より新しい」復旧可能な側に倒れます。①②いずれの失敗でもメモリはロールバックされ、`ApplyMsg.SnapshotPersisted` で KV 側の二重書きを抑止します。起動時は `persistence.VerifySnapshotConsistency` が復旧不能な組み合わせ（Raft 境界 > snapshot）で起動を拒否します
-- **R4（✅ 解消・`f53617e`）snapshot メタデータとペイロードの同一世代化**: `Snapshotter.ReadSnapshot` が `*raft.SnapshotData`（index/term/data）の immutable envelope を返し、`sendSnapshotToPeer` は `InstallSnapshotArgs` と follower の `MatchIndex`/`NextIndex` をその envelope だけから組み立てます。ロック内で読んだ境界は「snapshot を送るべきか」の判定にのみ使います
+- **R4（✅ 解消・`f53617e`）snapshot メタデータとペイロードの同一世代化**: `Snapshotter.ReadSnapshot` が `*raft.SnapshotData`（index/term/data）の immutable envelope を返し、`sendSnapshotToPeer` は `InstallSnapshotArgs` と follower の次の `NextIndex` をその envelope だけから組み立てます。ロック内で読んだ境界は「snapshot を送るべきか」の判定にのみ使います
 - **R5（✅ 解消・`156510a`）古い snapshot による状態の後退**: Raft 側は `args.LastIncludedIndex <= volatile.LastApplied` の snapshot を無視し（term 更新と election timer reset は有効な leader 通信として行う）、KV 側 `installSnapshotFromApplyMsg` も `msg.SnapshotIndex <= lastAppliedIndex` を無視する単調性ガードを持ちます
 - **B3（✅ 解消・`f873d9b`）受信ハンドラのブロッキング送信**: ③のメモリ適用は専用の applier goroutine に引き渡すだけになり、`rs.mu` を保持したまま state machine を待つことはなくなりました。①②は従来どおりハンドラ内で、この順序のまま完了します
 - **R15（✅ 解消・`c8c87d0` / `3ad0220` / `b3fbdbb`）chunk 転送**: `InstallSnapshotArgs` に `Offset`/`Done` が加わり（`omitempty` なので offset 0・done true の 1 chunk は従来メッセージ相当）、leader は envelope を `snapshotChunkSize`（既定 64 KiB）ごとに分割して送ります。受信側は Figure 13 の受信ルール 2–4 に従い、途中の chunk はメモリ上のバッファに溜めるだけで **done が来るまで Raft 状態・KV・ディスクを一切変更しません**。したがって上の順序不変条件①②③は、組み立て済み payload に対して従来どおり 1 snapshot につき 1 回だけ走ります。中断した転送は途中状態を捨てるだけで後始末が要りません。`installSnapshotTimeout` は 1 chunk あたりの上限になり、chunk 間で停止シグナル・降格・応答 term・期待 offset を確認して中断できます。再開は実装せず、失敗した round は次の tick が offset 0 から envelope を読み直して送り直します。**残る制約**: 受信側は payload 全体をメモリに溜めてから 1 回で atomic write するため、両端のピークメモリは chunk 化では減りません
@@ -549,6 +552,8 @@ no-op エントリは適用ループで実行スキップされますが `lastAp
     停止順、R22 learner 昇格判定の書き込み負荷下での飢え、R23 snapshot ACK 後の commit 再評価、
     R24 snapshot 転送中の heartbeat 停止、R25 止まった snapshot 転送の破棄、R26 persist 失敗応答に
     よる全ログ再送。詳細は KNOWN_ISSUES.md
+13. ✅ 完了 — R28（follower に入っていない snapshot を「入った」と数える、`3390782`）と
+    R29（入った snapshot を認識できず送り続ける、`318a3e8`）
 
 ---
 

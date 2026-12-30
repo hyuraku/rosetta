@@ -3,6 +3,7 @@ package raft
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -52,12 +53,23 @@ func (d *durabilityLog) order() []string {
 	return append([]string(nil), d.writes...)
 }
 
+// errBrokenDisk is what the fakes below return for a write they are told to fail.
+var errBrokenDisk = errors.New("simulated disk failure")
+
 // recordingSnapshotter is a Snapshotter that keeps the installed payload in
 // memory and logs every write.
 type recordingSnapshotter struct {
 	mu      sync.Mutex
 	log     *durabilityLog
 	current *SnapshotData
+	broken  bool
+}
+
+// breakDisk makes every InstallSnapshot fail, until it is called with false.
+func (r *recordingSnapshotter) breakDisk(broken bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.broken = broken
 }
 
 func (r *recordingSnapshotter) CreateSnapshot(int, int) ([]byte, error) { return nil, nil }
@@ -65,6 +77,9 @@ func (r *recordingSnapshotter) CreateSnapshot(int, int) ([]byte, error) { return
 func (r *recordingSnapshotter) InstallSnapshot(data []byte, idx, term int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.broken {
+		return errBrokenDisk
+	}
 	r.log.record(writePayload)
 	r.current = &SnapshotData{
 		LastIncludedIndex: idx,
@@ -93,14 +108,26 @@ func (r *recordingSnapshotter) installed() *SnapshotData {
 
 // recordingPersister is a Persister that logs every SaveRaftState.
 type recordingPersister struct {
-	mu    sync.Mutex
-	log   *durabilityLog
-	saved *PersistentState
+	mu     sync.Mutex
+	log    *durabilityLog
+	saved  *PersistentState
+	broken func(*PersistentState) bool
+}
+
+// breakDisk makes the saves for which broken reports true fail, until it is
+// called with nil.
+func (p *recordingPersister) breakDisk(broken func(*PersistentState) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.broken = broken
 }
 
 func (p *recordingPersister) SaveRaftState(state *PersistentState) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.broken != nil && p.broken(state) {
+		return errBrokenDisk
+	}
 	p.log.record(writeBoundary)
 	saved := *state
 	p.saved = &saved
