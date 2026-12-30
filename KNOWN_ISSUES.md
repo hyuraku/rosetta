@@ -25,7 +25,7 @@
 |---|---|
 | ✅ FIXED | 47（A1–A8, B1, B2, B3, C1, C2, C3, C4, D1, D2, D3, D4, D5, E1, E2, R1, R2, R3, R4, R5, R6, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27） |
 | 🟠 PARTIAL | 0 |
-| ❌ UNFIXED | 0 |
+| ❌ UNFIXED | 1（グループ R フォローアップ: R28。P3、commit 済みのデータが失われる経路は見つかっていない） |
 
 **実用上の含意**: ログ圧縮（グループ A）の受信側 §7 保持ルール（A7）は解消済みで、圧縮を
 有効にしても分岐 suffix を無条件保持することはない。2026-09-06 の再監査で見つかった snapshot
@@ -62,7 +62,9 @@ non-voting member の追いつき段階、`37a60f5` / `40f92cf`）も解消し�
 テストヘルパーの停止順（R21）、learner 昇格の書き込み負荷下での飢え（R22）、snapshot 経路の
 commit 遅延（R23）・heartbeat 停止（R24）・受信バッファ無制限（R25）、persist 失敗応答による
 全ログ再送（R26）。いずれも P3 で、安全性性質の違反ではなく liveness／資源／テストの項目である。
-R21–R26 はすべて修正済みである。ID がすべて閉じたことは「監査されていない経路が無い」ことの証明ではない。
+R21–R26 はすべて修正済みである。その修正中（2026-12-28）に、follower に入っていない snapshot を leader が
+「入った」とみなす問題を見つけ、R28 として起票した。これは**未対応**である。
+ID が閉じたことは「監査されていない経路が無い」ことの証明ではない。
 本プロジェクトは学習用であり、本番運用可ではない。
 
 降格処理は `becomeFollowerLocked` に一本化され（R6・`ac93fcb`）、高 term を見て降格した元 leader も
@@ -144,6 +146,7 @@ R7・R8 は監査に存在しない（欠番ではなく、そもそも採番さ
 R21–R26 は 2026-09-07 の R20 実装・審査（PR #33）で見つかったフォローアップで、いずれも P3。
 すべて修正済み。R21 の不安定失敗を除き、既存の `go test`／`-race` では検出されていなかった。
 R27 は 2026-12-24 に決定論的シミュレーション（`sim/`）で見つかった項目（P3）で、修正済み。
+R28 は 2026-12-28 に R22・R23 の修正中に見つかった項目で、P3・未対応。
 
 | ID | 概要 | 優先度 | 状態 | 根拠（現コード）/ 監査参照 |
 |---|---|---|---|---|
@@ -172,6 +175,7 @@ R27 は 2026-12-24 に決定論的シミュレーション（`sim/`）で見つ�
 | R25 | InstallSnapshot 受信側の `pendingChunks`（`raft/state.go`、`snapshotAssembly`）は payload 全体をメモリに蓄積し、サイズ上限も idle timeout も無かった。破棄されるのは term／leader の変化、leader による offset 0 からの再開、snapshot が適用済み以下になった場合、停止時の 4 つだけだった（`discardSnapshotAssemblyLocked` の呼び出し元）。同じ leader・同じ term のまま転送が途中で止まると部分 payload を保持し続けた。同一クラスタ内で leader を偽装できない前提では資源の項目であり安全性の項目ではない。送信側のピークメモリも payload 1 本分（R15 の既知の制限） | P3 | ✅ FIXED | `8b3152c`。最後に chunk を受け入れた時刻を `snapshotAssembly.lastChunkAt` に持ち、`handleTick` から呼ぶ `dropStalledSnapshot` が、`snapshotIdleTimeout`（10 秒 = `installSnapshotTimeout` の 2 倍）のあいだ次の chunk が来なければ破棄する。あとから続きが届いても offset 0 からのやり直しを求めるだけなので安全。起票時の案「election timeout の数倍」は採らなかった: 送信側は 1 chunk の応答を最長 5 秒待つので、それより短いと遅いだけの正常な転送を捨てる（750ms にすると、chunk に 1 秒かかる転送がシミュレーションで終わらなくなった）。**サイズの上限は設けない**（2026-12-28 に決定）: `MaxRaftState` はバイト数ではなくコマンドの件数で、期待 snapshot サイズは導けない。KV ストアはデータ全体をメモリに持つので、上限を付けても必要なメモリは減らず、超えた follower が追いつけなくなるだけである。受信中に payload 1 本分のメモリを使う点は変わらない（`docs/log-compaction.md` の Streaming 節）。テスト: `raft/snapshotchunks_internal_test.go` の `TestStalledSnapshotIsDropped`、`sim/snapshot_test.go` の `TestFollowerDoesNotCampaignDuringASlowSnapshot`（1 chunk 4.9 秒の転送が捨てられないこと） |
 | R26 | `AppendEntries`（`raft/rpc.go`）は冒頭の `becomeFollowerLocked` で term 変更の persist に失敗すると `Success=false` を返すが、`ConflictIndex`/`ConflictTerm` を設定しなかった（ゼロ値のまま）。leader 側の `handleReplicationConflict` は `ConflictTerm == -1` 以外を「衝突 term」として扱い、term 0 のエントリは存在しないので `NextIndex = ConflictIndex = 0` → 下限 1 に丸められ、次の round は先頭からの全ログ再送（圧縮済みなら snapshot 送信）になる。follower の一時的な storage エラー 1 回で復旧コストが最大化する。R13 は境界 term 照合と commit 上限を扱い、この経路は対象外だった | P3 | ✅ FIXED | `4554f72`。応答に `ConflictTerm = -1`、`ConflictIndex = args.PrevLogIndex + 1` を入れ、leader が `NextIndex` を動かさず同じ位置から再試行するようにした。R13-4 で直した append 失敗の応答と同じ値なので、`AppendEntriesReply.retryFromSamePosition` にまとめた。`Success=false` のままなので R2 の規律（persist 前に ACK しない）は変わらない。テスト: `sim/replication_test.go` の `TestFailedTermSaveDoesNotResendTheLog`（修正前は、1 件しか欠けていない follower に全ログ 22 件を送っていた） |
 | R27 | 当選時 no-op の保存に失敗すると `appendNoOpLocked`（`raft/noop.go`）はログに残して続行し、以後 no-op を再試行しなかった。その term のエントリが無いので、クライアントの書き込みが来るまで commit index が進まず、その間 ReadIndex と `ProposeConfigChange` は `ErrNoCurrentTermCommit` を返し続け、再起動した leader の state machine は空のままだった。安全性ではなく liveness の項目 | P3 | ✅ FIXED | `581fea2`。`retryNoOpLocked`（`raft/noop.go`）を `sendHeartbeats` の先頭で呼び、ログ末尾が現 term のエントリでなければ no-op の追記を tick ごとに再試行する。ログの term は減らないので、末尾だけ見れば現 term のエントリの有無が分かる。クライアントの書き込みが先に入っていれば追記しない。再試行の失敗はログに出さない（最初の失敗だけ残る）。`sim/` のランダム障害で発見（2026-12-24、seed 1162）。テスト: `sim/crash_test.go` の `TestLeaderRetriesItsNoOp`、および書き込みなしの収束を求めるようにした `chaos` |
+| R28 | follower に入っていない snapshot を、leader が「入った」とみなす。`InstallSnapshotReply`（`raft/rpc.go`）は term と次の offset しか持たず、受信側の `InstallSnapshot` は最後の chunk（`Done`）で失敗しても成功時と同じ応答を返す。送信側の `streamSnapshotToPeer` は `Done` への応答なら中身を見ずに成功とし、`sendSnapshotToPeer` がその follower の `MatchIndex`/`NextIndex` を snapshot の境界まで進める。引き金は 4 つ: (1) payload の保存失敗、(2) Raft 境界の persist 失敗（`adoptSnapshotBoundaryLocked`）、(3) term の persist 失敗（`becomeFollowerLocked`。1 chunk で終わる snapshot だけ。複数 chunk なら最初の chunk で offset が合わず打ち切られる）、(4) 最後の chunk が届く前に follower が再起動し、受信済みの chunk を失った場合（`acceptSnapshotChunkLocked` は offset 0 からのやり直しを求めるが、その値は成功時の応答と区別できない）。**影響**: `MatchIndex` が「follower が確かに持っている位置」でなくなる。R22 の修正（`91421f7`）より前は、データを持たない learner がこの応答だけで voter に昇格した（voter 1 台に 1 台足す場合、commit には両方が要るので、その follower が直るまで書き込みが止まりうる）。修正後に確認できた影響は進捗の誤りだけである: 次の AppendEntries が `PrevLogIndex` の照合で拒否されて `NextIndex` が戻り、snapshot を送り直す。故障が続くあいだ learner は昇格せず、直れば次の round で入る。commit 済みのデータが失われる経路は見つかっていない（snapshot が覆うのは leader が commit 済みの位置までなので、誤った `MatchIndex` は新しい commit の票にならない）。ただしコードを追った範囲の結論で、**網羅的な検証ではない** | P3 | ❌ UNFIXED | R22・R23 の修正中に発見（2026-12-28）。再現（使い捨ての複製で `ccc7906` に対して 4 つとも確認。テストはリポジトリに入れていない）: (1) `raft/sendsnapshot_internal_test.go` の `newSnapshotTransferFixture` で、follower に `InstallSnapshot` が常にエラーを返す `Snapshotter` を付けて `replicate()` を 1 回呼ぶと、follower の境界は 0 のまま、leader は `MatchIndex`=40・`NextIndex`=41 になる。(2) は `LastIncludedIndex` が 40 の状態の保存だけを失敗させる `Persister`、(3) は 1 chunk の payload と常に失敗する `Persister` で同じ結果になる。(4) `sim/snapshot_test.go` と同じ転送で最後の chunk だけを遅らせ、届く前に follower を `Crash`→`Restart` すると、境界 0・ログ 2 件の follower の `MatchIndex` が 3 になる。対策候補（どちらも実装して試してはいない）: (a) snapshot の応答では `NextIndex` だけを進め、`MatchIndex` は次の AppendEntries が `PrevLogIndex` で一致したときに進める。応答の形を変えずに 4 つとも塞げる見込みで、R22 の昇格判定とも同じ考え方になる。`MatchIndex` が進むのは round 1 回分遅れる。(b) `InstallSnapshotReply` に「入った」ことを示す印を足し、payload と境界が durable になったとき（または既にその先まで適用済みのとき）だけ立てる。印を返さない旧版の follower が混ざると、送り直しが終わらないおそれがある。注意: `MatchIndex` の単調性（`499c4b8`）と、persist の前に ACK しない規律（R2）を壊さないこと |
 
 ## 注記（レビュー後に判明した事実）
 
@@ -253,3 +257,4 @@ A 群（A1–A8）も A7 の修正で解消した。2026-09-06 再監査（グ�
 11. ✅ 完了 — R20（learner／non-voting member の追いつき段階、`37a60f5` / `40f92cf` /
     `534680b`）。これをもって監査 §6 のロードマップ（監査由来の R1–R20）は完了
 12. ✅ 完了 — フォローアップ R21–R27（すべて P3）
+13. ❌ 未着手 — R28（snapshot の応答だけで `MatchIndex` を進めない、P3）
