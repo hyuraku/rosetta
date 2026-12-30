@@ -890,8 +890,8 @@ func (rs *RaftState) handleReplicationConflict(peerID string, reply *AppendEntri
 //
 // The envelope goes out as a sequence of chunks (KNOWN_ISSUES.md R15); all of
 // them describe that one envelope, so the R4 property is unaffected by the
-// split. nextIndex only moves once the follower has answered the final chunk,
-// because before that it cannot have installed anything.
+// split. A transfer that ends without an answer, because of a failed RPC or a
+// demotion, leaves nextIndex where it was, and the next round starts over.
 func (rs *RaftState) sendSnapshotToPeer(
 	transport RPCTransport,
 	peerID string,
@@ -933,23 +933,25 @@ func (rs *RaftState) sendSnapshotToPeer(
 	if rs.state != Leader || rs.persistent.CurrentTerm != currentTerm {
 		return
 	}
-	// The follower got every chunk, but its reply does not say that it installed
-	// them: one that could not save the snapshot, or restarted and lost the earlier
-	// chunks, answers the same (KNOWN_ISSUES.md R28). So only guess that it goes on
-	// from the boundary of the envelope we shipped, and leave MatchIndex alone. The
-	// next AppendEntries has that boundary as its PrevLogIndex. If the follower
-	// accepts it, that proves what it has; if not, the refusal moves NextIndex back
-	// and the snapshot is sent again.
+	// The follower's answer does not say whether it has the snapshot. One that
+	// could not save it, or restarted and lost the earlier chunks, answers the last
+	// chunk like one that installed it (KNOWN_ISSUES.md R28), and one that had it
+	// all along refuses the first chunk (R29). So only guess that it goes on from
+	// the boundary of the envelope we shipped, and leave MatchIndex alone. The next
+	// AppendEntries has that boundary as its PrevLogIndex. If the follower accepts
+	// it, that proves what it has; if not, the refusal moves NextIndex back and the
+	// snapshot is sent again.
 	if next := snapshot.LastIncludedIndex + 1; next > rs.leader.NextIndex[peerID] {
 		rs.leader.NextIndex[peerID] = next
 	}
 }
 
 // streamSnapshotToPeer sends one snapshot envelope to peerID as a sequence of
-// chunks and reports whether the follower answered all of them. That does not
-// mean it has installed the snapshot (KNOWN_ISSUES.md R28). Every chunk names the
-// same envelope, so the follower can only assemble one generation
-// (KNOWN_ISSUES.md R4/R15).
+// chunks. It reports whether the transfer ended with an answer from the follower,
+// to the last chunk or refusing an earlier one, so that it is worth asking what
+// the follower has now; the answer itself does not say (KNOWN_ISSUES.md R28,
+// R29). Every chunk names the same envelope, so the follower can only assemble
+// one generation (KNOWN_ISSUES.md R4/R15).
 //
 // The whole transfer is one round of this peer's replication slot, so no entries
 // go to the follower meanwhile, only bare heartbeats (KNOWN_ISSUES.md R24). What
@@ -1015,12 +1017,14 @@ func (rs *RaftState) streamSnapshotToPeer(
 		}
 
 		if reply.Offset != end {
-			// The follower did not take this chunk (it refused the offset, or the
-			// snapshot is no longer newer than what it has applied). Stop rather
-			// than push the rest of a payload it is not assembling.
+			// The follower did not take this chunk, so do not push the rest. Either
+			// it is not assembling this payload and has to get it from the start, or
+			// it needs no snapshot, because it has applied as much already. The
+			// latter happens when its reply to the last chunk was lost, and sending
+			// the snapshot again would then get the same refusal forever.
 			rs.logger.Printf("sendSnapshotToPeer: %s expects offset %d after our chunk ending at %d; "+
-				"abandoning this round", peerID, reply.Offset, end)
-			return false
+				"ending this transfer", peerID, reply.Offset, end)
+			return true
 		}
 		offset = end
 	}

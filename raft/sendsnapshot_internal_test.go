@@ -572,3 +572,30 @@ func TestFailedInstallIsNotCounted(t *testing.T) {
 		})
 	}
 }
+
+// TestLostReplyToTheLastChunk is the R29 regression test: the follower installs
+// the snapshot, but the leader never hears of it and starts over. The follower
+// refuses the first chunk of a snapshot it already has, and the leader must not
+// answer that by sending the same chunk again, round after round.
+func TestLostReplyToTheLastChunk(t *testing.T) {
+	fixture := newSnapshotTransferFixture(t)
+	fixture.transport.setHook(func(n int, args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+		if !args.Done {
+			return nil, nil
+		}
+		fixture.follower.send(args)
+		return nil, errors.New("simulated loss of the reply")
+	})
+
+	fixture.replicate()
+	if idx, _ := fixture.follower.rs.GetSnapshotMetadata(); idx != 40 {
+		t.Fatalf("follower boundary = %d, want 40: it should have the snapshot by now", idx)
+	}
+	sent := len(fixture.transport.chunks())
+
+	fixture.replicate()
+	fixture.assertCountedInNextRound(t)
+	if again := len(fixture.transport.chunks()) - sent; again != 1 {
+		t.Fatalf("%d chunks were sent to a follower that has the snapshot, want 1", again)
+	}
+}
