@@ -97,7 +97,8 @@ type InstallSnapshotArgs struct {
 // received so far), and when a chunk was refused because it did not continue
 // what the receiver holds (0 to ask for a restart, or the length it holds if
 // that chunk simply arrived out of order). It is not meaningful on the reply to
-// a Done chunk.
+// a Done chunk, which does not tell whether the snapshot was installed either;
+// the leader finds that out from the next AppendEntries.
 type InstallSnapshotReply struct {
 	Term   int `json:"term"`
 	Offset int `json:"offset,omitempty"`
@@ -665,7 +666,7 @@ func (rs *RaftState) markSnapshotRound(peerID string, currentTerm int) {
 // It says nothing about the log: PrevLogIndex 0 matches any log, and there are
 // no entries and no commit index, none of which the follower could use before it
 // has the snapshot. For the same reason the reply does not touch
-// NextIndex/MatchIndex, which stay the snapshot round's alone to move.
+// NextIndex/MatchIndex, which stay the replication round's alone to move.
 func (rs *RaftState) sendBareHeartbeat(transport RPCTransport, peerID string, currentTerm int) {
 	ctx, cancel := rs.withTimeout(appendEntriesTimeout)
 	defer cancel()
@@ -874,8 +875,8 @@ func (rs *RaftState) handleReplicationConflict(peerID string, reply *AppendEntri
 }
 
 // sendSnapshotToPeer ships the current snapshot to a follower whose required
-// entries have been compacted away, then advances that follower's match/next
-// index on success. Intended to run in its own goroutine.
+// entries have been compacted away, then advances that follower's nextIndex past
+// it. Intended to run in its own goroutine.
 //
 // nextIndex is the follower's nextIndex as sampled by replicateToPeer; it is
 // used only to decide whether the snapshot we can actually read is new enough
@@ -889,8 +890,8 @@ func (rs *RaftState) handleReplicationConflict(peerID string, reply *AppendEntri
 //
 // The envelope goes out as a sequence of chunks (KNOWN_ISSUES.md R15); all of
 // them describe that one envelope, so the R4 property is unaffected by the
-// split. The match/next index only moves once the follower has acknowledged the
-// final chunk, because only then has it installed anything.
+// split. nextIndex only moves once the follower has answered the final chunk,
+// because before that it cannot have installed anything.
 func (rs *RaftState) sendSnapshotToPeer(
 	transport RPCTransport,
 	peerID string,
@@ -907,9 +908,9 @@ func (rs *RaftState) sendSnapshotToPeer(
 		return
 	}
 	// A snapshot that ends before the entry this follower already has cannot
-	// move it forward, and installing it would drag its match index backwards.
-	// This means our own snapshot file is behind the boundary we compacted to,
-	// so wait for the next generation rather than shipping a useless payload.
+	// move it forward. This means our own snapshot file is behind the boundary we
+	// compacted to, so wait for the next generation rather than shipping a useless
+	// payload.
 	if snapshot.LastIncludedIndex < nextIndex-1 {
 		rs.logger.Printf("sendSnapshotToPeer: snapshot at index %d is older than %s's nextIndex %d; not sending",
 			snapshot.LastIncludedIndex, peerID, nextIndex)
@@ -932,28 +933,23 @@ func (rs *RaftState) sendSnapshotToPeer(
 	if rs.state != Leader || rs.persistent.CurrentTerm != currentTerm {
 		return
 	}
-	// Follower has now installed the snapshot we actually shipped, so its match
-	// index follows that envelope's boundary — not the boundary we happened to
-	// read from our own state before the send. Monotonic for the same reason as
-	// the AppendEntries path: a slow InstallSnapshot acknowledged after the
-	// follower has already been caught up further must not drag it back.
-	if snapshot.LastIncludedIndex > rs.leader.MatchIndex[peerID] {
-		rs.leader.MatchIndex[peerID] = snapshot.LastIncludedIndex
-	}
-	if next := rs.leader.MatchIndex[peerID] + 1; next > rs.leader.NextIndex[peerID] {
+	// The follower got every chunk, but its reply does not say that it installed
+	// them: one that could not save the snapshot, or restarted and lost the earlier
+	// chunks, answers the same (KNOWN_ISSUES.md R28). So only guess that it goes on
+	// from the boundary of the envelope we shipped, and leave MatchIndex alone. The
+	// next AppendEntries has that boundary as its PrevLogIndex. If the follower
+	// accepts it, that proves what it has; if not, the refusal moves NextIndex back
+	// and the snapshot is sent again.
+	if next := snapshot.LastIncludedIndex + 1; next > rs.leader.NextIndex[peerID] {
 		rs.leader.NextIndex[peerID] = next
 	}
-	// The other place a follower's progress moves, so the commit index is looked
-	// at again here too (KNOWN_ISSUES.md R23). That can commit a configuration
-	// without this node and step it down, which clears rs.leader; anything added
-	// below has to check for it.
-	rs.updateCommitIndex()
 }
 
 // streamSnapshotToPeer sends one snapshot envelope to peerID as a sequence of
-// chunks and reports whether the follower acknowledged all of them — i.e.
-// whether it has installed the snapshot. Every chunk names the same envelope, so
-// the follower can only assemble one generation (KNOWN_ISSUES.md R4/R15).
+// chunks and reports whether the follower answered all of them. That does not
+// mean it has installed the snapshot (KNOWN_ISSUES.md R28). Every chunk names the
+// same envelope, so the follower can only assemble one generation
+// (KNOWN_ISSUES.md R4/R15).
 //
 // The whole transfer is one round of this peer's replication slot, so no entries
 // go to the follower meanwhile, only bare heartbeats (KNOWN_ISSUES.md R24). What

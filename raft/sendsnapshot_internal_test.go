@@ -123,10 +123,10 @@ func newLeaderWithBoundary(
 	return rs
 }
 
-// relayTransport delivers InstallSnapshot chunks to a real follower RaftState
-// and records every one of them, so a test can watch a transfer from both ends.
+// relayTransport delivers RPCs to a real follower RaftState and records every
+// InstallSnapshot chunk, so a test can watch a transfer from both ends.
 //
-// hook, when set before the transfer starts, runs first and can take an RPC
+// hook, when set before the transfer starts, runs first and can take a chunk
 // over: returning a non-nil reply or an error short-circuits delivery, which is
 // how a chunk is made to fail, to answer at a higher term, or to block.
 type relayTransport struct {
@@ -145,7 +145,9 @@ func (r *relayTransport) SendRequestVote(
 func (r *relayTransport) SendAppendEntries(
 	ctx context.Context, target string, args *AppendEntriesArgs,
 ) (*AppendEntriesReply, error) {
-	return &AppendEntriesReply{Term: args.Term, Success: true}, nil
+	reply := &AppendEntriesReply{}
+	r.follower.AppendEntries(args, reply)
+	return reply, nil
 }
 
 func (r *relayTransport) SendInstallSnapshot(
@@ -222,8 +224,9 @@ func newSnapshotTransferFixtureWithPayload(t *testing.T, payload []byte) *snapsh
 	}
 }
 
-// replicate runs one replication round, which falls through to the snapshot
-// send path because the follower's nextIndex is below the leader's boundary.
+// replicate runs one replication round. The first one falls through to the
+// snapshot send path, because the follower's nextIndex is below the leader's
+// boundary.
 func (f *snapshotTransferFixture) replicate() {
 	f.leader.replicateToPeer(f.transport, transferPeerID, 4, 40)
 }
@@ -236,6 +239,20 @@ func (f *snapshotTransferFixture) matchIndex(t *testing.T) int {
 		return 0
 	}
 	return f.leader.leader.MatchIndex[transferPeerID]
+}
+
+// assertCountedInNextRound follows a completed transfer. The reply to the last
+// chunk does not show that the snapshot was installed; the AppendEntries of the
+// next round does, and only that may move MatchIndex (KNOWN_ISSUES.md R28).
+func (f *snapshotTransferFixture) assertCountedInNextRound(t *testing.T) {
+	t.Helper()
+	if got := f.matchIndex(t); got != 0 {
+		t.Fatalf("MatchIndex[%s] = %d on the snapshot reply alone, want 0", transferPeerID, got)
+	}
+	f.replicate()
+	if got := f.matchIndex(t); got != 40 {
+		t.Fatalf("MatchIndex[%s] = %d after the next round, want 40", transferPeerID, got)
+	}
 }
 
 // TestSendSnapshotSplitsIntoChunks is the large-snapshot case: a payload larger
@@ -281,9 +298,7 @@ func TestSendSnapshotSplitsIntoChunks(t *testing.T) {
 	if idx, term := fixture.follower.rs.GetSnapshotMetadata(); idx != 40 || term != 4 {
 		t.Fatalf("follower boundary = (%d, %d), want (40, 4)", idx, term)
 	}
-	if got := fixture.matchIndex(t); got != 40 {
-		t.Fatalf("MatchIndex[%s] = %d, want 40", transferPeerID, got)
-	}
+	fixture.assertCountedInNextRound(t)
 }
 
 // TestSendSnapshotAbandonsRoundWhenAChunkFails is the interruption case. A chunk
@@ -323,9 +338,7 @@ func TestSendSnapshotAbandonsRoundWhenAChunkFails(t *testing.T) {
 	if installed == nil || !bytes.Equal(installed.Data, fixture.payload) {
 		t.Fatal("the retried transfer did not deliver the leader's payload")
 	}
-	if got := fixture.matchIndex(t); got != 40 {
-		t.Fatalf("MatchIndex[%s] = %d after the retry, want 40", transferPeerID, got)
-	}
+	fixture.assertCountedInNextRound(t)
 }
 
 // TestSendSnapshotSendsEmptyPayloadAsOneChunk pins the degenerate case: a
@@ -346,9 +359,7 @@ func TestSendSnapshotSendsEmptyPayloadAsOneChunk(t *testing.T) {
 	if idx, term := fixture.follower.rs.GetSnapshotMetadata(); idx != 40 || term != 4 {
 		t.Fatalf("follower boundary = (%d, %d), want (40, 4)", idx, term)
 	}
-	if got := fixture.matchIndex(t); got != 40 {
-		t.Fatalf("MatchIndex[%s] = %d, want 40", transferPeerID, got)
-	}
+	fixture.assertCountedInNextRound(t)
 }
 
 // TestSendSnapshotStepsDownMidTransfer covers a demotion discovered part-way
@@ -466,15 +477,12 @@ func TestSendSnapshotUsesOneGeneration(t *testing.T) {
 			args.LastIncludedIndex, args.LastIncludedTerm, args.Data)
 	}
 
-	// The follower installed generation B, so its match index follows that
-	// envelope's boundary rather than the boundary we sampled before sending.
+	// The next round starts from generation B's boundary, not from the one we
+	// sampled before sending.
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
-	if got := rs.leader.MatchIndex[peerID]; got != 14 {
-		t.Fatalf("MatchIndex[%s] = %d, want 14 (the boundary actually shipped)", peerID, got)
-	}
 	if got := rs.leader.NextIndex[peerID]; got != 15 {
-		t.Fatalf("NextIndex[%s] = %d, want 15", peerID, got)
+		t.Fatalf("NextIndex[%s] = %d, want 15 (one past the boundary actually shipped)", peerID, got)
 	}
 }
 
@@ -511,54 +519,56 @@ func TestSendSnapshotSkipsStaleEnvelope(t *testing.T) {
 	}
 }
 
-// TestSnapshotAckReevaluatesCommitIndex is the R23 regression test: the snapshot
-// acknowledgement moves MatchIndex just as an AppendEntries reply does, so it has
-// to look at the commit index too, not leave that to the next tick.
+// TestFailedInstallIsNotCounted is the R28 regression test: a follower that
+// cannot save the snapshot answers the last chunk just like one that could, so
+// the leader must not take that reply for an installed snapshot. Once the disk
+// works again the follower has to catch up.
 //
-// The state is set up by hand. A running leader never gets here, because its
-// snapshot covers only what it has already committed; the test pins down that the
-// two reply paths follow one rule.
-func TestSnapshotAckReevaluatesCommitIndex(t *testing.T) {
-	const (
-		peerID = "n3"
-		term   = 4
-	)
-	rs, stop := newLeaderWithLog(t, peerID, term, 3)
-	defer stop()
-	snapshotter := &generationSnapshotter{
-		current: &SnapshotData{LastIncludedIndex: 3, LastIncludedTerm: term, Data: []byte("state")},
-	}
+// sim/snapshot_test.go covers the other way to get there, a follower that
+// restarts and loses the chunks it had.
+func TestFailedInstallIsNotCounted(t *testing.T) {
+	always := func(*PersistentState) bool { return true }
+	for _, tc := range []struct {
+		name         string
+		payload      []byte
+		breakPayload bool
+		breakState   func(*PersistentState) bool
+	}{
+		{"the payload", bigPayload(), true, nil},
+		{"the boundary", bigPayload(), false, func(s *PersistentState) bool { return s.LastIncludedIndex == 40 }},
+		// With more than one chunk, the first reply would already end the transfer.
+		{"the term", []byte("one chunk"), false, always},
+	} {
+		t.Run(tc.name+" was not saved", func(t *testing.T) {
+			fixture := newSnapshotTransferFixtureWithPayload(t, tc.payload)
+			fixture.follower.snapshotter.breakDisk(tc.breakPayload)
+			fixture.follower.persister.breakDisk(tc.breakState)
 
-	rs.sendSnapshotToPeer(&captureTransport{}, peerID, term, 1, snapshotter)
+			for round := 1; round <= 4; round++ {
+				fixture.replicate()
+				if got := fixture.matchIndex(t); got != 0 {
+					t.Fatalf("round %d: MatchIndex[%s] = %d for a follower without the snapshot, want 0",
+						round, transferPeerID, got)
+				}
+			}
+			if !fixture.transport.chunks()[len(fixture.transport.chunks())-1].Done {
+				t.Fatal("no transfer reached its last chunk, so this shows nothing")
+			}
+			if idx, _ := fixture.follower.rs.GetSnapshotMetadata(); idx != 0 {
+				t.Fatalf("the follower's boundary is %d although its disk is broken", idx)
+			}
 
-	if match, _, commit := rs.peerProgress(peerID); match != 3 || commit != 3 {
-		t.Fatalf("after the snapshot was acknowledged: MatchIndex = %d, CommitIndex = %d, want 3 and 3", match, commit)
-	}
-}
-
-// TestSnapshotAckMayDemoteTheLeader covers what the commit re-evaluation can lead
-// to: committing a configuration without this node makes it step down, which
-// drops the leader state while the acknowledgement is still being handled.
-func TestSnapshotAckMayDemoteTheLeader(t *testing.T) {
-	const (
-		peerID = "n3"
-		term   = 4
-	)
-	rs, stop := newLeaderWithLog(t, peerID, term, 0)
-	defer stop()
-	rs.mu.Lock()
-	index, err := rs.appendConfigEntryLocked(NewClusterConfig([]string{peerID}))
-	rs.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshotter := &generationSnapshotter{
-		current: &SnapshotData{LastIncludedIndex: index, LastIncludedTerm: term, Data: []byte("state")},
-	}
-
-	rs.sendSnapshotToPeer(&captureTransport{}, peerID, term, 1, snapshotter)
-
-	if state := rs.GetNodeState(); state != Follower {
-		t.Fatalf("node state = %v after committing a configuration without it, want Follower", state)
+			fixture.follower.snapshotter.breakDisk(false)
+			fixture.follower.persister.breakDisk(nil)
+			for range 3 { // at most: a refused AppendEntries, the snapshot, an accepted one
+				fixture.replicate()
+			}
+			if got := fixture.matchIndex(t); got != 40 {
+				t.Fatalf("MatchIndex[%s] = %d after the disk was repaired, want 40", transferPeerID, got)
+			}
+			if idx, term := fixture.follower.rs.GetSnapshotMetadata(); idx != 40 || term != 4 {
+				t.Fatalf("follower boundary = (%d, %d), want (40, 4)", idx, term)
+			}
+		})
 	}
 }
