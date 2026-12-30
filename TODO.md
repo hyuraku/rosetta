@@ -561,11 +561,12 @@ Create official client libraries for easy integration.
 
 ### 12.5. Follow-ups filed after the 2026-09 re-audit work
 **Priority:** 🟢 Low (all P3)
-**Status:** R28 and the code-quality items are open — filed 2026-09-07 during
-the R20 work (PR #33), except R28, filed 2026-12-28 while fixing R22 and R23
+**Status:** Defects done; the code-quality items are open — filed 2026-09-07
+during the R20 work (PR #33), except R28 (2026-12-28, while fixing R22 and R23)
+and R29 (2026-12-30, while fixing R28)
 
-Defects with a KNOWN_ISSUES.md ID (details and evidence are in the R21–R26 and
-R28 rows there):
+Defects with a KNOWN_ISSUES.md ID (details and evidence are in the R21–R26,
+R28 and R29 rows there):
 - [x] R21 — `main_test.go`'s `newTestHTTPServer` cleanup ran `kvs.Close()`
       before `node.Kill()`, the reverse of the R19 shutdown order; the source of
       the rare `-race` failure of `TestHandleKVBatchPathReturns501` — `0c467a1`
@@ -584,13 +585,19 @@ R28 rows there):
       in the receiver's `pendingChunks` indefinitely; it is dropped after 10
       seconds without a chunk — `8b3152c`. There is no size cap, on purpose; see
       the R25 row.
-- [ ] R28 — the leader takes any reply to the last chunk of a snapshot as
-      "installed" and advances `MatchIndex`, even when the follower failed to
-      save it, or restarted and lost the earlier chunks. No path that loses
-      committed data was found, but the search was not exhaustive. The R28 row
-      has the reproductions and two candidate fixes.
+- [x] R28 — the leader took any reply to the last chunk of a snapshot as
+      "installed" and advanced `MatchIndex`, even when the follower failed to
+      save it, or restarted and lost the earlier chunks; now only an accepted
+      AppendEntries moves `MatchIndex` — `3390782`
+- [x] R29 — the reverse: when the reply to the last chunk was lost, the leader
+      kept resending the first chunk of a snapshot the follower already had, and
+      the follower stayed behind until the leader changed — `318a3e8`
 
 Code-quality items without an ID (no behavior defect):
+- [ ] No scenario in `sim/`'s seed exploration (`TestExplore`) sends a snapshot;
+      `sim/snapshot_test.go` only plays fixed cases. A throwaway scenario that
+      crashed the follower and broke its disk during transfers found R29 within
+      35 seeds, so a permanent one is worth having.
 - [ ] `TakeSnapshot` and `InstallSnapshotFromData` in `raft/snapshot.go` are a
       second implementation of the snapshot paths that only tests call; the RPC
       path (`sendSnapshotToPeer` / `InstallSnapshot`) is the one that runs. Merge
@@ -642,7 +649,7 @@ Code-quality items without an ID (no behavior defect):
 - [x] Basic Raft implementation
 - [x] Key-value operations
 - [x] Persistence
-- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). The follow-ups R21-R26 filed on 2026-09-07 are done too; R28, filed on 2026-12-28, is open (P3, no path to losing committed data found; item 12.5). That is not a claim that unaudited paths are clean
+- [x] All confirmed safety issues in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) fixed (groups A/B/C/D/E done; R1-R20 from the 2026-09-06 re-audit also done). The follow-ups R21-R26 filed on 2026-09-07 are done too, and so are R28 and R29, found while fixing those (item 12.5). That is not a claim that unaudited paths are clean
 - [x] Log compaction reworked and wired
 - [ ] Monitoring
 - [x] Documentation verified against code (2026-07 overhaul)
