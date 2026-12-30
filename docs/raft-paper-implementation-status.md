@@ -1,6 +1,6 @@
 # Raft論文実装状況比較
 
-> 最終検証: 2026-09-07 against commit `61daab8`（選挙タイマーの抜粋は 2026-12-24、`19d50b4` の上の変更に対して、no-op の再試行（R27）は同日、`50fc1fa` の上の変更に対して更新）
+> 最終検証: 2026-09-07 against commit `61daab8`（選挙タイマーの抜粋は 2026-12-24、`19d50b4` の上の変更に対して、no-op の再試行（R27）は同日、`50fc1fa` の上の変更に対して、learner の昇格判定（R22）と persist 失敗の応答（R26）は 2026-12-28、`91421f7` に対して更新）
 
 本ドキュメントは [Raft論文](https://raft.github.io/raft.pdf) の内容と rosetta プロジェクトの実装状況を比較したものです。本プロジェクトは学習目的の実装であり、既知の安全性違反は `KNOWN_ISSUES.md`（`docs/safety-review-2026-07-07.md` および `docs/raft-audit-2026-09-06.md` の再監査結果を反映した現在のステータス表）に集約されています。
 
@@ -19,7 +19,7 @@
 
 （A1〜E2 の ID は see ../KNOWN_ISSUES.md を参照。R1〜R18 は 2026-09-06 再監査 `docs/raft-audit-2026-09-06.md` で新規に確認された ID、R19 以降はその修正作業中に見つかった ID で、詳細は KNOWN_ISSUES.md のグループ R を参照）
 
-> **現在の未修正**: 監査由来の R1–R20 はすべて解消。R20 の実装・審査（2026-09-07）で起票したフォローアップのうち R22・R24・R25（learner 昇格の飢え、snapshot 経路の heartbeat 停止・受信バッファ。すべて P3、liveness／資源の項目）が未対応。B3（`applyCh` への送信を `rs.mu` 保持のまま行う liveness 問題）と R19（`Kill` が goroutine の終了を待たない）は解消した（`f873d9b` / `7c96f14` / `13570d5`）。監査が P0 とした R1–R5 はすべて解消し（`2c26b9a` / `c362ae4` / `0695b95` / `f53617e` / `156510a`）、P1 の R6 と data race 2 件（E1/E2）も解消した（`ac93fcb` / `c5fdc0f` / `7e3eb61`）。KV/client/API 細部の R9–R12（`29bf047` / `73e744f` / `e71926a` / `9d411ba`）と、AppendEntries の境界 term 検査・commit 上限の R13（`f0b0ba9` / `4d81414` / `ae33b52` / `87234ad`）と、InstallSnapshot の chunk 転送（R15・`c8c87d0` / `3ad0220` / `b3fbdbb`）も解消した。R14（joint consensus による動的メンバーシップ）も解消した（`9da332c` / `3a82a6a` / `49e513e` / `54fba63`）。R16（設定の raft への配線、`5aff2e6`）と R18（benchmark/examples の契約、`3438f81`）も解消し、最後に残っていた R20（learner／non-voting member の追いつき段階、`37a60f5` / `40f92cf`）も解消した。ただしこれは「監査由来の ID がすべて閉じた」という意味であって、監査されていない経路が無いことの証明ではなく、上記のフォローアップ R22・R24・R25 も残っている。本プロジェクトは教育用途であり、本番運用可ではない。
+> **現在の未修正**: 監査由来の R1–R20 はすべて解消。R20 の実装・審査（2026-09-07）で起票したフォローアップのうち R24・R25（snapshot 経路の heartbeat 停止・受信バッファ。どちらも P3、liveness／資源の項目）が未対応。B3（`applyCh` への送信を `rs.mu` 保持のまま行う liveness 問題）と R19（`Kill` が goroutine の終了を待たない）は解消した（`f873d9b` / `7c96f14` / `13570d5`）。監査が P0 とした R1–R5 はすべて解消し（`2c26b9a` / `c362ae4` / `0695b95` / `f53617e` / `156510a`）、P1 の R6 と data race 2 件（E1/E2）も解消した（`ac93fcb` / `c5fdc0f` / `7e3eb61`）。KV/client/API 細部の R9–R12（`29bf047` / `73e744f` / `e71926a` / `9d411ba`）と、AppendEntries の境界 term 検査・commit 上限の R13（`f0b0ba9` / `4d81414` / `ae33b52` / `87234ad`）と、InstallSnapshot の chunk 転送（R15・`c8c87d0` / `3ad0220` / `b3fbdbb`）も解消した。R14（joint consensus による動的メンバーシップ）も解消した（`9da332c` / `3a82a6a` / `49e513e` / `54fba63`）。R16（設定の raft への配線、`5aff2e6`）と R18（benchmark/examples の契約、`3438f81`）も解消し、最後に残っていた R20（learner／non-voting member の追いつき段階、`37a60f5` / `40f92cf`）も解消した。ただしこれは「監査由来の ID がすべて閉じた」という意味であって、監査されていない経路が無いことの証明ではなく、上記のフォローアップ R24・R25 も残っている。本プロジェクトは教育用途であり、本番運用可ではない。
 
 ---
 
@@ -366,25 +366,22 @@ follower は 503 + `X-Raft-Leader`）と `GET /cluster/config`（どのノード
   一方で `QuorumReached` は `Voters`／`OldVoters` しか見ないので、**quorum 計算は
   一切変わりません**（これが安全性の要）。`IsVoter` は learner に対して false なので
   立候補せず（`raft/node.go` の既存ゲート）、`RequestVote` も learner なら拒否します。
-- **昇格は leader が自動で行う**（`promoteCaughtUpLearnerLocked`）。`MatchIndex` を
-  前進させた直後（AppendEntries 応答／snapshot ACK）の同じ `rs.mu` 区間で、
-  `MatchIndex[learner] >= lastAbsLogIndex()` かつ learner を導入した構成エントリが
-  commit 済み・非 joint なら、learner を `Voters` へ移した **C_old,new** を追記します。
+- **昇格は leader が自動で行う**（`promoteCaughtUpLearnerLocked`）。AppendEntries 応答で
+  `MatchIndex` を前進させた直後の同じ `rs.mu` 区間で、learner が 1 round を終えており、
+  learner を導入した構成エントリが commit 済み・非 joint なら、learner を `Voters` へ移した
+  **C_old,new** を追記します。
   以後は既存の `advanceConfigChangeLocked` が C_new まで運びます。persist 失敗時は
   追記をロールバックし、次の応答で再試行します。
 - 同時 1 変更の規律は維持されます。learner が居る間は追加も voter 削除も
   `ErrConfigChangeInProgress` で拒否し、例外は**その learner の削除**だけ
   （追いつかない追加を取り消す唯一の手段）。
-- **簡略化**: 「追いついた」の判定は上記 1 回の観測です。博士論文の「複数ラウンドを
-  行い最後のラウンドが election timeout 以内に終わること」（追随し**続けられるか**を
-  測る基準）は実装していません。早すぎる昇格は起きませんが、**遅れる方向のコストは
-  実在します**: `lastAbsLogIndex()` を読むのは要求送信時ではなく応答処理時なので、
-  往復の間にクライアント書き込みが入ると、送信時点では追いついていた learner の
-  足元で末尾が動きます。書き込みが続いているクラスタでは健全な learner が往復 1 回分
-  だけ遅れ続け、書き込みが途切れるまで昇格しません（途切れれば次の応答で昇格します）。
-  クラスタ自体は影響を受けません（learner は quorum に数えられない）が、構成変更が
-  完了しないので次の変更も受け付けません。運用上は書き込み負荷の低いときに追加します
-  （判定の改善は KNOWN_ISSUES.md R22 として追跡）。
+- **「追いついた」の判定**は博士論文 §4.2.1 の round です（R22 解消・`91421f7`）。round は
+  「開始時点の leader のログ末尾まで複製する」1 回分で、`ElectionTimeoutBase` 未満で終われば
+  昇格します。AppendEntries は毎回ログの末尾まで送るので、1 要求が 1 round です。往復の間に
+  入った書き込みは次の round の分なので、書き込みが続いていても昇格します。snapshot は境界までしか
+  届かないので round とは数えず、次の tick の AppendEntries が判定します。
+  **簡略化**: 博士論文の「決まった回数の round を試し、最後まで遅ければ追加を打ち切る」は
+  実装していません。追いつけない learner は learner のまま残り、`/cluster/remove` で取り消します。
 - **範囲外**: 恒久的な learner（read replica）はありません。learner は昇格待ちの
   一時状態であり、出口は昇格か削除の 2 つだけです。
 
@@ -505,7 +502,7 @@ no-op エントリは適用ループで実行スキップされますが `lastAp
 - リース方式にあったクロック依存・過半数喪失時の step-down 欠如がなくなりました。孤立した旧リーダーは `confirmLeadership` が過半数 ACK を得られず `ErrLeadershipNotConfirmed` を返し、stale 値を返しません。より高い term を見たら `stepDown` します。D1/D2 解消（commit `b3b21a4`）。see ../KNOWN_ISSUES.md (D1, D2)
 - 当選時 no-op（`becomeLeader`）により、新リーダーは前任 term のコミット済みエントリを advance してから読みを許可します。D3 解消（commit `60fd631`）。see ../KNOWN_ISSUES.md (D3)
 
-**残る性質（安全性の穴ではない）**: 選挙直後、no-op がコミットされるまでの短時間は `ErrNoCurrentTermCommit` を返します（no-op の保存に失敗した場合は、tick ごとの再試行が成功するまで続きます。R27 解消）。これは安全のための待ちであり、レイテンシ上の性質です。読み取りは線形化されており、グループ R の監査由来 ID はすべて閉じています（フォローアップ R22・R24・R25 は未対応）が、本プロジェクトは教育用途であり、監査されていない経路が無いことまでは保証しません。
+**残る性質（安全性の穴ではない）**: 選挙直後、no-op がコミットされるまでの短時間は `ErrNoCurrentTermCommit` を返します（no-op の保存に失敗した場合は、tick ごとの再試行が成功するまで続きます。R27 解消）。これは安全のための待ちであり、レイテンシ上の性質です。読み取りは線形化されており、グループ R の監査由来 ID はすべて閉じています（フォローアップ R24・R25 は未対応）が、本プロジェクトは教育用途であり、監査されていない経路が無いことまでは保証しません。
 
 ---
 
@@ -542,9 +539,9 @@ no-op エントリは適用ループで実行スキップされますが `lastAp
     quorum を変えない単一構成で `Learners` に足すだけになり、追いついた learner を leader が
     `promoteCaughtUpLearnerLocked` で C_old,new へ昇格させる。恒久 learner は範囲外 — P2
 12. 🔶 進行中 — フォローアップ R21–R26（R20 の実装・審査で起票、すべて P3）。修正済みは R21 テスト
-    ヘルパーの停止順、R23 snapshot ACK 後の commit 再評価、R26 persist 失敗応答による全ログ再送。
-    残りは R22 learner 昇格判定の書き込み負荷下での飢え、R24 snapshot 転送中はその peer への
-    heartbeat が止まる、R25 受信側 `pendingChunks` に上限と idle timeout が無い。
+    ヘルパーの停止順、R22 learner 昇格判定の書き込み負荷下での飢え、R23 snapshot ACK 後の
+    commit 再評価、R26 persist 失敗応答による全ログ再送。
+    残りは R24 snapshot 転送中はその peer への heartbeat が止まる、R25 受信側 `pendingChunks` に上限と idle timeout が無い。
     詳細と推奨順は KNOWN_ISSUES.md
 
 ---

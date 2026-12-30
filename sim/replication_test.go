@@ -9,53 +9,44 @@ import (
 	"rosetta/raft"
 )
 
-// KNOWN_ISSUES.md R22, which is unfixed: a healthy learner is not promoted while
-// each of its replies finds a newer entry in the leader's log. This pins down
-// the current behavior; fixing R22 should turn the first half around.
-func TestLearnerPromotionStarvesUnderWrites(t *testing.T) {
-	c := NewCluster(1, &ClusterConfig{
-		NodeIDs: []string{"A", "B", "C"},
-		Joining: []string{"D"},
-		Network: NetworkConfig{MinDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond},
-	})
-	defer c.Close()
-	must(t, writeUntilCommitted(c, "ready", c.nodeIDs))
-	leader := c.elections[len(c.elections)-1].Node
-	if _, err := c.nodes[leader].ProposeConfigChange(true, "D", "D"); err != nil {
-		t.Fatal(err)
-	}
-	promoted := func() bool { return c.nodes[leader].GetClusterConfig().IsVoter("D") }
+// KNOWN_ISSUES.md R22: a healthy learner is promoted even if every one of its
+// replies finds a newer entry in the leader's log. A single voter commits its own
+// writes at once, so there the commit index is always out of the learner's reach
+// as well.
+func TestLearnerIsPromotedUnderWrites(t *testing.T) {
+	for _, voters := range [][]string{{"A"}, {"A", "B", "C"}} {
+		t.Run(fmt.Sprintf("%d voters", len(voters)), func(t *testing.T) {
+			c := NewCluster(1, &ClusterConfig{
+				NodeIDs: voters,
+				Joining: []string{"D"},
+				Network: NetworkConfig{MinDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond},
+			})
+			defer c.Close()
+			must(t, writeUntilCommitted(c, "ready", c.nodeIDs))
+			leader := c.elections[len(c.elections)-1].Node
+			if _, err := c.nodes[leader].ProposeConfigChange(true, "D", "D"); err != nil {
+				t.Fatal(err)
+			}
 
-	writes := 0
-	c.beforeReply = func(from, to string, reply any) {
-		if _, ok := reply.(*raft.AppendEntriesReply); !ok || from != "D" || to != leader {
-			return
-		}
-		writes++
-		index, _, accepted := c.Propose(leader, fmt.Sprintf("write-%d", writes))
-		if !accepted {
-			t.Fatalf("leader %s refused write %d", leader, writes)
-		}
-		if writes%10 == 0 {
-			match := c.nodes[leader].GetRaftState().GetLeaderState().MatchIndex["D"]
-			t.Logf("%v: write %d at index %d; D was known to have %d", c.Now(), writes, index, match)
-		}
+			writes := 0
+			c.beforeReply = func(from, to string, reply any) {
+				if _, ok := reply.(*raft.AppendEntriesReply); !ok || from != "D" || to != leader {
+					return
+				}
+				writes++
+				if _, _, accepted := c.Propose(leader, fmt.Sprintf("write-%d", writes)); !accepted {
+					t.Fatalf("leader %s refused write %d", leader, writes)
+				}
+			}
+			mustReach(t, c, "promotion", time.Second, func() bool {
+				cfg := c.nodes[leader].GetClusterConfig()
+				return cfg.IsVoter("D") && !cfg.IsJoint()
+			})
+			if writes == 0 {
+				t.Fatal("nothing was written before the promotion, so this shows nothing")
+			}
+		})
 	}
-	early, err := c.RunUntil(3*time.Second, promoted)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if early {
-		t.Fatalf("D was promoted at %v after %d writes; is R22 fixed?", c.Now(), writes)
-	}
-	if writes < 10 {
-		t.Fatalf("only %d writes in 3s, too few to show anything", writes)
-	}
-
-	c.beforeReply = nil
-	stopped := c.Now()
-	mustReach(t, c, "promotion", time.Second, promoted)
-	t.Logf("writes stopped at %v; D became a voter %v later", stopped, c.Now()-stopped)
 }
 
 // KNOWN_ISSUES.md R26: a follower that fails to save a new term says nothing
