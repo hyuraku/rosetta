@@ -222,6 +222,10 @@ func (c *Cluster) observe() {
 		}
 		for len(p.applyCh) > 0 {
 			msg := <-p.applyCh
+			if msg.SnapshotValid { // stands for many entries, so it is not one in the history
+				c.note(fmt.Sprintf("%s installed a snapshot up to index %d", id, msg.SnapshotIndex))
+				continue
+			}
 			a := Applied{
 				At: c.Now(), Node: id, Run: p.run,
 				Index: msg.CommandIndex, Term: msg.CommandTerm, Command: fmt.Sprint(msg.Command),

@@ -1,6 +1,7 @@
 # Log Compaction and Snapshotting
 
-> Last verified: 2026-09-06 against commit `e183622`.
+> Last verified: 2026-09-06 against commit `e183622` (heartbeats during a snapshot
+> transfer: 2026-12-28 against `545e193`).
 
 This document describes the log compaction and snapshotting features in Rosetta, which are intended to prevent unbounded log growth and enable efficient operation over long periods.
 
@@ -347,7 +348,9 @@ InstallSnapshot RPC is intended to be used when:
 >
 > `installSnapshotTimeout` (5s) now bounds one chunk rather than a whole transfer, and the leader checks the stop signal, its own role/term, the reply's term and the reply's expected offset between chunks, so a round is abandoned promptly instead of after a timeout. There is no resume: a failed chunk ends the round and the next tick starts again from offset 0 with a freshly read envelope, which may by then be a newer generation. The receiver's offset check is what makes restarting safe — a stray chunk from the abandoned round cannot continue the new one.
 >
-> **What chunking does not fix**: the receiver still buffers the whole payload in memory before installing it (installing must stay one atomic write), and the leader still reads the whole envelope, so peak memory on both sides is unchanged. What is bounded is the size and the duration of a single RPC — and with it how long that peer's in-flight replication slot is held by one message. The slot itself is still held for the whole transfer, so heartbeats to that follower are still paused while a snapshot ships (a PR #26 follow-up, not addressed here).
+> **What chunking does not fix**: the receiver still buffers the whole payload in memory before installing it (installing must stay one atomic write), and the leader still reads the whole envelope, so peak memory on both sides is unchanged. What is bounded is the size and the duration of a single RPC — and with it how long that peer's in-flight replication slot is held by one message.
+>
+> **Heartbeats during a transfer** (R24, fixed in `545e193`): the slot is held for the whole transfer, so no log entries go to that follower meanwhile. Every tick does send it an empty AppendEntries alongside, with at most one outstanding. Without those, a chunk that took longer than an election timeout to arrive made the follower campaign and depose the leader. Their replies are read only for a higher term and never move `NextIndex`/`MatchIndex`.
 >
 > Everything the RPC asserts about the snapshot comes from one envelope (R4, fixed in `f53617e`): `Snapshotter.ReadSnapshot` returns a `*raft.SnapshotData` holding `LastIncludedIndex`, `LastIncludedTerm` and `Data` from a single atomic `snapshot.json` read, and `sendSnapshotToPeer` builds `InstallSnapshotArgs` — and the follower's `MatchIndex`/`NextIndex` on success — from that value alone. The boundary `replicateToPeer` samples under `rs.mu.RLock` is used only to decide *whether* to send a snapshot; `nextIndex` is carried across so a snapshot ending before the entry the follower already has is skipped rather than shipped (it would drag that follower's match index backwards). Previously the boundary came from the sampled state and the bytes from a later, unlocked read, so a compaction in between produced an RPC claiming one generation's boundary for another's payload.
 

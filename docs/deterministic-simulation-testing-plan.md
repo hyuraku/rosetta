@@ -1,6 +1,6 @@
 # 決定論的シミュレーションテスト（DST）の実装計画
 
-> Last verified: 2026-12-24 against commit `42e6d9a`（Step 6 はこのコミットの上の変更。R27 に関する記述は `50fc1fa` の上の変更、R22 に関する記述は 2026-12-28、`91421f7`）
+> Last verified: 2026-12-24 against commit `42e6d9a`（Step 6 はこのコミットの上の変更。R27 に関する記述は `50fc1fa` の上の変更、R22 と R24 に関する記述は 2026-12-28、`545e193`）
 >
 > 状態：Step 1 は [`sim/scheduler.go`](../sim/scheduler.go)、Step 2 は [`sim/network.go`](../sim/network.go) に実装済み。Step 3 は [`sim/cluster.go`](../sim/cluster.go)、[`sim/invariants.go`](../sim/invariants.go)、[`raft/runtime.go`](../raft/runtime.go) に実装済み。Step 4 は [`sim/scenario_test.go`](../sim/scenario_test.go) のシナリオと、`sim/invariants.go` の適用履歴の判定として実装済み。Step 5 は [`sim/process.go`](../sim/process.go) と [`sim/crash_test.go`](../sim/crash_test.go) に実装済み。Step 6 は [`sim/explore_test.go`](../sim/explore_test.go) と [`simulation.yml`](../.github/workflows/simulation.yml) に実装済みだが、GitHub Actions 上ではまだ一度も実行していない。
 
@@ -56,7 +56,7 @@ A から B と C に Ping を送り、受信側が Pong を返す。各メッセ
 - **Figure 8**（`TestOldTermEntryIsNotCommittedByCounting`）　no-op の保存だけを失敗させ続け、前の term のエントリが過半数に複製されても確定しないことを確かめる。
 - **ランダムな障害**（`sim/scenario_test.go` の `chaos`）　停止、再起動、保存の失敗、隔離、書き込みを seed で混ぜ、最後に障害を止めて、適用済みのエントリを失わずに全ノードが一致することを確かめる。この検査で [KNOWN_ISSUES.md の R27](../KNOWN_ISSUES.md) （no-op の保存に失敗したリーダーが再試行しない）が見つかり、修正した。以後は、書き込みの助けなしに収束することを求めている。
 
-仮想ディスクが扱うのは Raft の状態（`SaveRaftState`）だけである。スナップショットの保存、ログ圧縮、KV 層、実際の `FileStorage` は検証の対象外である。
+仮想ディスクが扱うのは Raft の状態（`SaveRaftState`）だけである。スナップショットの保存、ログ圧縮、KV 層、実際の `FileStorage` は検証の対象外である。スナップショットの転送だけは、`sim/snapshot_test.go` が chunk の遅い回線で確かめる（[KNOWN_ISSUES.md の R24](../KNOWN_ISSUES.md)）。
 
 ## Step 6　複数の seed による自動検証
 

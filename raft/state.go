@@ -109,15 +109,30 @@ type LeaderState struct {
 	NextIndex  map[string]int
 	MatchIndex map[string]int
 
-	// inFlight marks the peers that currently have a replication RPC outstanding
-	// (an AppendEntries, or the InstallSnapshot replicateToPeer may fall through
-	// to). Ticks skip a peer that is still busy, so at most one replication RPC
-	// per peer is in flight at a time. Without it every 50ms tick spawned another
-	// round regardless, letting a 5-second InstallSnapshot run alongside a stream
-	// of AppendEntries to the same follower and letting their replies land out of
-	// order. The map is recreated by initializeLeaderState, so a slot can never
-	// leak across leader terms.
-	inFlight map[string]bool
+	// inFlight holds what is outstanding to each peer; a missing entry means
+	// nothing is. A round is an AppendEntries, or the InstallSnapshot transfer
+	// replicateToPeer may fall through to. Ticks do not start a round while one is
+	// running, so only one RPC at a time can move a peer's
+	// NextIndex/MatchIndex. Without it every 50ms tick spawned another round
+	// regardless, letting a 5-second InstallSnapshot run alongside a stream of
+	// AppendEntries to the same follower and letting their replies land out of
+	// order.
+	inFlight map[string]*peerSlot
+}
+
+// peerSlot is one peer's replication slot. Guarded by rs.mu.
+//
+// Whoever claims it keeps the pointer and releases through that. The map is
+// recreated by initializeLeaderState and loses the peers that leave the
+// configuration, so a round that outlives its term or its peer's membership
+// releases a slot nobody uses any more, not the one claimed since.
+type peerSlot struct {
+	// round is set while a replication round is running, and snapshot once that
+	// round has turned out to be a snapshot transfer.
+	round, snapshot bool
+	// heartbeat is set while a bare heartbeat is outstanding. Those are sent only
+	// alongside a snapshot transfer (see sendBareHeartbeat).
+	heartbeat bool
 }
 
 // Persister interface for saving/loading persistent state
@@ -667,7 +682,7 @@ func (rs *RaftState) initializeLeaderState() {
 	rs.leader = &LeaderState{
 		NextIndex:  make(map[string]int),
 		MatchIndex: make(map[string]int),
-		inFlight:   make(map[string]bool),
+		inFlight:   make(map[string]*peerSlot),
 	}
 
 	nextIndex := rs.lastAbsLogIndex() + 1

@@ -272,3 +272,40 @@ func TestHeartbeatsSerializePerPeer(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestStaleRoundDoesNotReleaseTheNextSlot lets a round outlive the leadership it
+// was started in. When it ends, it must not mark the peer idle for the leadership
+// that followed, or that one would start a second round next to its first.
+func TestStaleRoundDoesNotReleaseTheNextSlot(t *testing.T) {
+	const peerID = "n3"
+	rs, stop := newLeaderWithLog(t, peerID, 1, 1)
+	defer stop()
+
+	stale, current := newGatedTransport(), newGatedTransport()
+	rs.sendHeartbeats(stale)
+	<-stale.started
+
+	rs.SetState(Follower)
+	rs.SetState(Leader)
+	rs.sendHeartbeats(current)
+	<-current.started
+
+	// The stale round is the only one that can finish: the other is still gated.
+	close(stale.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for _, inFlight, _ := stale.peak(peerID); inFlight > 0; _, inFlight, _ = stale.peak(peerID) {
+		if time.Now().After(deadline) {
+			t.Fatal("the stale round did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // it releases its slot just after that
+
+	rs.sendHeartbeats(current)
+	time.Sleep(20 * time.Millisecond) // a second round would have been sent by now
+	if _, _, total := current.peak(peerID); total != 1 {
+		t.Errorf("%d rounds were started for %s in the new leadership, want 1 while it is outstanding", total, peerID)
+	}
+	close(current.release)
+	rs.Stop()
+}
