@@ -882,9 +882,15 @@ func (rs *RaftState) sendSnapshotToPeer(
 	if next := rs.leader.MatchIndex[peerID] + 1; next > rs.leader.NextIndex[peerID] {
 		rs.leader.NextIndex[peerID] = next
 	}
-	// The other place a follower's progress moves, so the other place a learner
-	// can turn out to have caught up (KNOWN_ISSUES.md R20). A snapshot that
-	// happens to end at the leader's last log index is enough on its own.
+	// The other place a follower's progress moves, so the commit index and the
+	// learners are looked at again here too, in the order replicateToPeer does it
+	// (KNOWN_ISSUES.md R23, R20). A snapshot that happens to end at the leader's
+	// last log index is enough to promote a learner on its own.
+	//
+	// updateCommitIndex can commit a configuration without this node and step it
+	// down, which clears rs.leader. promoteCaughtUpLearnerLocked checks for that;
+	// anything added below has to as well.
+	rs.updateCommitIndex()
 	rs.promoteCaughtUpLearnerLocked()
 }
 
