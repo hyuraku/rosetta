@@ -19,6 +19,15 @@ func (s *savedSnapshot) InstallSnapshot([]byte, int, int) error    { return nil 
 // snapshot is on its way, however long one chunk takes. Otherwise it campaigns,
 // the leader steps down, and the transfer never finishes.
 func TestFollowerDoesNotCampaignDuringASlowSnapshot(t *testing.T) {
+	// Several election timeouts, and just below what the leader waits for one
+	// chunk: no transfer it still believes in may be dropped as stalled
+	// (KNOWN_ISSUES.md R25).
+	for _, chunkDelay := range []time.Duration{time.Second, 4900 * time.Millisecond} {
+		t.Run(chunkDelay.String(), func(t *testing.T) { transferSlowly(t, chunkDelay) })
+	}
+}
+
+func transferSlowly(t *testing.T, chunkDelay time.Duration) {
 	c := NewCluster(1, &ClusterConfig{
 		NodeIDs: []string{"A", "B", "C"},
 		Network: NetworkConfig{MinDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond},
@@ -47,13 +56,13 @@ func TestFollowerDoesNotCampaignDuringASlowSnapshot(t *testing.T) {
 
 	c.network.extraDelay = func(m Message) time.Duration {
 		if _, ok := m.Payload.(rpcMessage).body.(*raft.InstallSnapshotArgs); ok {
-			return time.Second // several election timeouts
+			return chunkDelay
 		}
 		return 0
 	}
 	c.Restart(lagging)
 	elected, from := len(c.elections), len(c.network.trace)
-	mustReach(t, c, "installed snapshot", (chunks+1)*time.Second, func() bool {
+	mustReach(t, c, "installed snapshot", (chunks+1)*chunkDelay, func() bool {
 		index, _ := c.nodes[lagging].GetRaftState().GetSnapshotMetadata()
 		return index == last
 	})

@@ -1,7 +1,7 @@
 # Log Compaction and Snapshotting
 
 > Last verified: 2026-09-06 against commit `e183622` (heartbeats during a snapshot
-> transfer: 2026-12-28 against `545e193`).
+> transfer and dropping a stalled one: 2026-12-28 against `8b3152c`).
 
 This document describes the log compaction and snapshotting features in Rosetta, which are intended to prevent unbounded log growth and enable efficient operation over long periods.
 
@@ -348,7 +348,7 @@ InstallSnapshot RPC is intended to be used when:
 >
 > `installSnapshotTimeout` (5s) now bounds one chunk rather than a whole transfer, and the leader checks the stop signal, its own role/term, the reply's term and the reply's expected offset between chunks, so a round is abandoned promptly instead of after a timeout. There is no resume: a failed chunk ends the round and the next tick starts again from offset 0 with a freshly read envelope, which may by then be a newer generation. The receiver's offset check is what makes restarting safe — a stray chunk from the abandoned round cannot continue the new one.
 >
-> **What chunking does not fix**: the receiver still buffers the whole payload in memory before installing it (installing must stay one atomic write), and the leader still reads the whole envelope, so peak memory on both sides is unchanged. What is bounded is the size and the duration of a single RPC — and with it how long that peer's in-flight replication slot is held by one message.
+> **What chunking does not fix**: the receiver still buffers the whole payload in memory before installing it (installing must stay one atomic write), and the leader still reads the whole envelope, so peak memory on both sides is unchanged. What is bounded is the size and the duration of a single RPC — and with it how long that peer's in-flight replication slot is held by one message. What the receiver does not do is hold on to a transfer that has stalled: when no chunk has arrived for `snapshotIdleTimeout` (10s, twice `installSnapshotTimeout`), it drops the partial payload, and a chunk that turns up later is answered with offset 0 (R25, fixed in `8b3152c`). There is no size cap. The state machine is held in memory as a whole anyway, so a cap would save nothing and leave a follower beyond it unable to catch up.
 >
 > **Heartbeats during a transfer** (R24, fixed in `545e193`): the slot is held for the whole transfer, so no log entries go to that follower meanwhile. Every tick does send it an empty AppendEntries alongside, with at most one outstanding. Without those, a chunk that took longer than an election timeout to arrive made the follower campaign and depose the leader. Their replies are read only for a higher term and never move `NextIndex`/`MatchIndex`.
 >

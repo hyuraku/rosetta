@@ -110,6 +110,7 @@ func (rn *RaftNode) handleElectionTimeout() {
 
 func (rn *RaftNode) handleTick() {
 	rn.publishPeerAddresses()
+	rn.state.dropStalledSnapshot()
 	if rn.state.GetNodeState() == Leader {
 		rn.state.sendHeartbeats(rn.transport)
 	}

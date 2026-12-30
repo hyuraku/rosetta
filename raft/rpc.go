@@ -1410,6 +1410,7 @@ func (rs *RaftState) acceptSnapshotChunkLocked(
 			lastIncludedIndex: args.LastIncludedIndex,
 			lastIncludedTerm:  args.LastIncludedTerm,
 			buf:               append([]byte(nil), args.Data...),
+			lastChunkAt:       rs.now(),
 		}
 		reply.Offset = len(rs.pendingChunks.buf) // rule 4
 		return nil, false
@@ -1437,6 +1438,7 @@ func (rs *RaftState) acceptSnapshotChunkLocked(
 	}
 
 	assembly.buf = append(assembly.buf, args.Data...) // rule 3
+	assembly.lastChunkAt = rs.now()
 
 	if !args.Done {
 		reply.Offset = len(assembly.buf) // rule 4
