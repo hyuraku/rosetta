@@ -35,6 +35,21 @@ type AppendEntriesReply struct {
 	ConflictIndex int `json:"conflictIndex,omitempty"` // First index of ConflictTerm
 }
 
+// retryFromSamePosition marks a refusal that says nothing about the follower's
+// log: it could not save what it had to save before answering. The leader should
+// send the same thing again.
+//
+// Left at their zero value, ConflictTerm/ConflictIndex would read to
+// handleReplicationConflict as "conflicting term 0": it finds no entry with term
+// 0 in its own log, falls back to ConflictIndex 0, and NextIndex gets clamped to
+// 1 — resending this follower's entire log (KNOWN_ISSUES.md R13-4, R26).
+// ConflictTerm=-1 with this request's own PrevLogIndex+1 leaves NextIndex where
+// it is.
+func (r *AppendEntriesReply) retryFromSamePosition(args *AppendEntriesArgs) {
+	r.ConflictTerm = -1
+	r.ConflictIndex = args.PrevLogIndex + 1
+}
+
 // InstallSnapshotArgs carries one chunk of a snapshot (paper §7, Figure 13). A
 // snapshot is shipped as a sequence of chunks that all describe the same
 // generation — the same (LastIncludedIndex, LastIncludedTerm) — where Data holds
@@ -203,6 +218,7 @@ func (rs *RaftState) AppendEntries(args *AppendEntriesArgs, reply *AppendEntries
 	if err := rs.becomeFollowerLocked(args.Term, args.LeaderID); err != nil {
 		rs.logger.Printf("AppendEntries: persist of term change failed: %v", err)
 		reply.Term = rs.persistent.CurrentTerm
+		reply.retryFromSamePosition(args)
 		return
 	}
 	reply.Term = rs.persistent.CurrentTerm
@@ -249,18 +265,7 @@ func (rs *RaftState) AppendEntries(args *AppendEntriesArgs, reply *AppendEntries
 				rs.persistent.Log = previousLog
 				rs.persistent.Config = previousConfig
 
-				// Tell the leader this was a transient storage failure, not a log
-				// conflict. Left at their zero value, ConflictTerm/ConflictIndex
-				// read to handleReplicationConflict as "conflicting term 0": it
-				// finds no entry with term 0 in its own log, falls back to
-				// ConflictIndex 0, and NextIndex gets clamped to 1 — resending this
-				// follower's entire log on every heartbeat until storage recovers
-				// (KNOWN_ISSUES.md R13-4). ConflictTerm=-1 with ConflictIndex set to
-				// this request's own PrevLogIndex+1 asks the leader to retry from
-				// exactly the position this request already tried, instead.
-				reply.ConflictTerm = -1
-				reply.ConflictIndex = args.PrevLogIndex + 1
-
+				reply.retryFromSamePosition(args)
 				rs.logger.Printf("AppendEntries: persist of log entries failed, rolled back merge: %v", err)
 				return
 			}
